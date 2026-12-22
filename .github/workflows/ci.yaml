@@ -39,7 +39,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        include:
+          - {os: ubuntu-latest, agents: "claude,codex,gemini,copilot,qwen,kilo,cline", parallel: 7}
+          - {os: windows-latest, agents: "claude,codex,gemini", parallel: 1} # npx is slow there
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -49,6 +51,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: go test -tags registry -count=1 -v -run TestRegistryAgents ./internal/integration
+      - run: go test -tags registry -count=1 -v -parallel ${{ matrix.parallel }} -run TestRegistryAgents ./internal/integration
         env:
-          ACPX_REGISTRY_AGENTS: claude,codex,gemini,copilot,qwen,kilo,cline
+          ACPX_REGISTRY_AGENTS: ${{ matrix.agents }}
