@@ -153,3 +153,21 @@ func TestParseState(t *testing.T) {
 		t.Fatal("an unreported list is known")
 	}
 }
+
+// A child's own state_update is its state; a session that is no child has none here.
+func TestSubagentOwnState(t *testing.T) {
+	s := NewSubagents()
+	announce(t, s, "root", `"sessionId":"a","state":{"state":"running"}`)
+	idle := json.RawMessage(`{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}`)
+	if n, ok, err := s.Apply("a", idle); err != nil || !ok || n.State.Activity != StateIdle {
+		t.Fatalf("%+v %v %v", n, ok, err)
+	}
+	if _, ok, err := s.Apply("root", idle); ok || err != nil {
+		t.Fatal("the root is a child")
+	}
+	// What was received before the connection ended may be handled after it.
+	s.Disconnected()
+	if n := announce(t, s, "root", `"sessionId":"a","capabilities":{"cancel":{}},"state":{"state":"running"}`); n.CanCancel || n.State.Activity != "" {
+		t.Fatalf("revived: %+v", n)
+	}
+}

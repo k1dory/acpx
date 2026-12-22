@@ -18,10 +18,15 @@ type session struct {
 	state    acpx.State
 	turns    []*Turn
 	pos      uint64            // grows with each update that counts here
-	inserted map[string]uint64 // message id → where its update came; kept while a prompt waits
+	inserted map[string]uint64 // message id → where its update came first, or its replay
 	ends     []end             // where work ended; kept while a prompt waits
-	replayed bool              // replay_complete came for the resume in progress
+	idleAt   uint64            // where the last idle state came
+	replay   *replay           // the history being replayed
 }
+
+// replay is a resume with history. What comes in it says which messages the session has, and
+// nothing of what it is doing now.
+type replay struct{ complete bool }
 
 type end struct {
 	pos   uint64
@@ -62,27 +67,42 @@ func (c *Conn) track(id string, u v2.SessionUpdate) error {
 	s.pos++
 	switch {
 	case message != "":
-		if _, seen := s.inserted[message]; !seen && len(s.turns) > 0 {
+		if _, seen := s.inserted[message]; !seen {
 			s.inserted[message] = s.pos
+		}
+		if s.replay != nil {
+			return nil
 		}
 		for _, t := range s.turns {
 			if t.messageID == message {
-				t.maybeEarlier = false // reported live: taken now
+				t.decide() // reported live: taken now
 			}
 		}
 	case u.ReplayComplete != nil:
-		s.replayed = true
+		if s.replay != nil {
+			s.replay.complete = true
+			s.replay = nil
+		}
+	case s.replay != nil: // a state of the past
 	default:
 		was := s.state.Activity
 		s.state = state
+		if state.Activity == acpx.StateIdle {
+			s.idleAt = s.pos
+		} else {
+			for _, t := range s.turns {
+				if t.insertedAt != 0 {
+					t.decide() // its work, or work it joined
+				}
+			}
+		}
 		// Only the change from work to idle ends it: a first or a repeated idle is a snapshot.
 		if state.Activity == acpx.StateIdle && was != "" && was != acpx.StateIdle && len(s.turns) > 0 {
 			s.ends = append(s.ends, end{s.pos, state})
-			for _, t := range slices.Clone(s.turns) {
-				s.settle(t)
-			}
 		}
-		c.watchEarlier(s)
+		for _, t := range slices.Clone(s.turns) {
+			s.settle(t)
+		}
 		c.changedLocked()
 	}
 	return nil
@@ -93,7 +113,8 @@ func (c *Conn) changedLocked() {
 	c.changed = make(chan struct{})
 }
 
-// settle ends a turn when work ended after its message was inserted.
+// settle ends a turn when work ended after its message was inserted, or when the session had the
+// message before the prompt was sent this time and is idle since.
 func (s *session) settle(t *Turn) {
 	if t.insertedAt == 0 {
 		return
@@ -104,12 +125,14 @@ func (s *session) settle(t *Turn) {
 			return
 		}
 	}
+	if t.insertedAt <= t.sentAt && s.state.Activity == acpx.StateIdle && s.idleAt > t.insertedAt {
+		s.finish(t, Result{State: s.state, Earlier: true}, nil)
+	}
 }
 
 func (s *session) finish(t *Turn, r Result, err error) {
 	s.turns = slices.DeleteFunc(s.turns, func(o *Turn) bool { return o == t })
 	if len(s.turns) == 0 {
-		clear(s.inserted)
 		s.ends = nil
 	}
 	select {
@@ -133,15 +156,24 @@ func (c *Conn) State(sessionID v2.SessionId) acpx.State {
 	return acpx.State{}
 }
 
-// WaitQuiet waits until nothing of a session runs: it is idle and, when the agent reports its
-// background work, there is none. An agent may start work again right after it (a follow-up of
+// WaitQuiet waits until nothing of a session runs: it is idle and has no background work. An agent
+// that does not report that list is taken by its subagents: none is known to work. An agent may start work again right after it (a follow-up of
 // background work that finished): give it a moment before freeing what it runs in.
 func (c *Conn) WaitQuiet(ctx context.Context, sessionID v2.SessionId) error {
 	for {
 		c.mu.Lock()
 		s, changed := c.sessions[string(sessionID)], c.changed
-		quiet := s != nil && s.state.Activity == acpx.StateIdle && len(s.state.Background) == 0
+		var st acpx.State
+		if s != nil {
+			st = s.state
+		}
 		c.mu.Unlock()
+		quiet := st.Activity == acpx.StateIdle && len(st.Background) == 0
+		if quiet && !st.BackgroundKnown {
+			quiet = !slices.ContainsFunc(c.subagents.Descendants(string(sessionID)), func(n acpx.Subagent) bool {
+				return n.State.Activity == acpx.StateRunning || n.State.Activity == acpx.StateRequiresAction || len(n.State.Background) > 0
+			})
+		}
 		if quiet {
 			return nil
 		}
@@ -187,7 +219,7 @@ func (c *Conn) Resume(ctx context.Context, p v2.ResumeSessionRequest) (Resumed, 
 		return Resumed{}, err
 	}
 	done := c.subagents.Reopen(id, p.ReplayFrom != nil)
-	if p.ReplayFrom != nil { // the replay tells them again
+	if p.ReplayFrom != nil && p.ReplayFrom.Start != nil { // the whole history tells them again
 		c.calls.Forget(id)
 		for _, child := range c.subagents.Descendants(id) {
 			c.calls.Forget(child.SessionID)
@@ -195,21 +227,36 @@ func (c *Conn) Resume(ctx context.Context, p v2.ResumeSessionRequest) (Resumed, 
 	}
 	c.mu.Lock()
 	s := c.sessionLocked(id)
-	s.replayed = false
+	var history *replay
+	if p.ReplayFrom != nil {
+		history = &replay{}
+	}
+	s.replay = history
 	if len(s.turns) == 0 {
-		s.state = acpx.State{} // the agent sends the current one
+		s.state, s.idleAt = acpx.State{}, 0 // the agent sends the current one
 	}
 	c.mu.Unlock()
 	r, err := c.view.ResumeSessionWithResponseHook(ctx, p, func(context.Context, v2.ResumeSessionResponse) error {
-		done(true) // in its place among the updates
+		// In its place among the updates.
+		done(true)
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if s.replay == history {
+			s.replay = nil
+		}
 		return nil
 	})
-	if err != nil {
-		done(false)
-	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return Resumed{ResumeSessionResponse: r, Replayed: p.ReplayFrom != nil && (s.replayed || err == nil)}, err
+	// When the client stopped waiting, the rest of the history is still to come: it ends with
+	// replay_complete.
+	if err != nil && (ctx.Err() == nil || history == nil) {
+		done(false)
+		if s.replay == history {
+			s.replay = nil
+		}
+	}
+	return Resumed{ResumeSessionResponse: r, Replayed: history != nil && (history.complete || err == nil)}, err
 }
 
 // ReplayAll is ResumeSessionRequest.ReplayFrom for the whole history.

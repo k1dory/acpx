@@ -12,11 +12,11 @@ import (
 	"io"
 	"maps"
 	"net/http"
-	"os/exec"
 	"path"
 	"runtime"
 	"slices"
 	"strings"
+	"time"
 )
 
 // RegistryURL is the public ACP registry (github.com/agentclientprotocol/registry).
@@ -85,6 +85,15 @@ type Agent struct {
 	Installed Launch
 	Package   *Package // nil: it has none
 	Needs     []string // commands it runs itself, to be installed with it
+	Engine    *Engine  // nil: it has none that can be chosen
+}
+
+// Engine is the agent's own CLI that an adapter runs. An adapter brings one, which gets old with
+// it and then does not know newer models.
+type Engine struct {
+	Command string `json:"command"` // the CLI as installed by itself
+	Env     string `json:"env"`     // the variable that tells the adapter to run that one
+	Package string `json:"package"` // the npm package the adapter brings
 }
 
 // Launch is how the package is run. It downloads and executes the package's code.
@@ -108,38 +117,6 @@ func (e *NotInstalledError) Error() string {
 		msg += fmt.Sprintf("; its package is %s", e.Agent.Package.Spec)
 	}
 	return msg
-}
-
-// Resolve is the launch that works on this machine: the installed agent, else, only when
-// download is set, its package at the registry's version. Otherwise the error is a
-// *NotInstalledError. For another machine or a container take Installed or Package themselves.
-func (a Agent) Resolve(download bool) (Launch, error) {
-	var missing []string
-	for _, c := range a.Needs {
-		if _, err := exec.LookPath(c); err != nil {
-			missing = append(missing, c)
-		}
-	}
-	if len(missing) > 0 {
-		return Launch{}, &NotInstalledError{Agent: a, Missing: missing}
-	}
-	if len(a.Installed.Args) > 0 {
-		file, err := exec.LookPath(a.Installed.Args[0])
-		if err == nil {
-			return Launch{Args: append([]string{file}, a.Installed.Args[1:]...), Env: a.Installed.Env}, nil
-		}
-		missing = append(missing, a.Installed.Args[0])
-	}
-	if a.Package != nil && download {
-		l := a.Package.Launch()
-		file, err := exec.LookPath(l.Args[0])
-		if err == nil {
-			l.Args[0] = file
-			return l, nil
-		}
-		missing = append(missing, l.Args[0])
-	}
-	return Launch{}, &NotInstalledError{Agent: a, Missing: missing}
 }
 
 // Registry is a set of agents. It is not to be changed while it is used elsewhere.
@@ -184,9 +161,21 @@ func (r *Registry) Add(a Agent) error {
 	return nil
 }
 
-// Fetch is the public registry as it is now, with what Builtin adds to it. It says which code is
-// downloaded and run (Resolve): an application that needs that to stay what it was tested with
-// uses Builtin.
+// Latest is the public registry as it is now, for Resolve to find the newest versions; when it
+// cannot be had, the error says why and the registry is Builtin.
+func Latest(ctx context.Context) (*Registry, error) {
+	ctx, stop := context.WithTimeout(ctx, 10*time.Second)
+	defer stop()
+	r, err := Fetch(ctx, http.DefaultClient, RegistryURL)
+	if err != nil {
+		return Builtin(), err
+	}
+	return r, nil
+}
+
+// Fetch is the public registry, or another in its format, with what Builtin adds to it. It says
+// which code is downloaded and run (Resolve): an application that needs that to stay what it was
+// tested with uses Builtin.
 func Fetch(ctx context.Context, client *http.Client, url string) (*Registry, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -224,6 +213,7 @@ type extra struct {
 	Args    []string `json:"args"`
 	Aliases []string `json:"aliases"`
 	Needs   []string `json:"needs"`
+	Engine  *Engine  `json:"engine"`
 }
 
 // Parse reads a registry in the public one's format, and adds what Builtin does.
@@ -257,7 +247,7 @@ func Parse(in io.Reader) (*Registry, error) {
 	r := &Registry{}
 	for _, e := range w.Agents {
 		x, d := k.Registry[e.ID], e.Distribution
-		a := Agent{ID: e.ID, Name: e.Name, Version: e.Version, Aliases: x.Aliases, Needs: x.Needs}
+		a := Agent{ID: e.ID, Name: e.Name, Version: e.Version, Aliases: x.Aliases, Needs: x.Needs, Engine: x.Engine}
 		command := x.Command
 		if b, ok := d.Binary[platform()]; ok {
 			if command == "" {

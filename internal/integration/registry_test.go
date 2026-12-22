@@ -34,7 +34,7 @@ func TestRegistryAgents(t *testing.T) {
 			if !ok {
 				t.Fatal("not known")
 			}
-			l, err := a.Resolve(true)
+			l, err := a.Resolve(t.Context(), agents.Newest)
 			if err != nil {
 				t.Fatal(err)
 			}

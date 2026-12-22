@@ -7,7 +7,7 @@
     "claude-acp": {"command": "claude-agent-acp", "aliases": ["claude", "claude-code", "claude-agent-acp"]},
     "cline": {"command": "cline"},
     "codebuddy-code": {"command": "codebuddy", "aliases": ["codebuddy"]},
-    "codex-acp": {"command": "codex-acp", "aliases": ["codex"]},
+    "codex-acp": {"engine": {"command": "codex", "env": "CODEX_PATH", "package": "@openai/codex"}, "command": "codex-acp", "aliases": ["codex"]},
     "cortex-code": {"aliases": ["cortex"]},
     "corust-agent": {"aliases": ["corust"]},
     "cursor": {"command": "cursor-agent", "aliases": ["cursor-agent"]},

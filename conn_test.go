@@ -343,3 +343,69 @@ func TestConcurrentUse(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// A permission request shows the call as it was when it was sent, whatever comes after it; the
+// client sees the agent's own _meta.
+func TestPermissionKeepsItsPlace(t *testing.T) {
+	client := newClient()
+	var conn *Conn
+	asked, slow := make(chan Request, 1), make(chan struct{})
+	client.ask = func(p acp.RequestPermissionRequest) acp.RequestPermissionResponse {
+		<-slow // the update after the request is handled first
+		if p.Meta["agent"] == nil {
+			t.Error("the agent's _meta is gone")
+		}
+		asked <- conn.PermissionRequest(p)
+		resp, _, _ := PermissionResponse(Request{}, Reply{Action: ActionCancel})
+		return resp
+	}
+	conn, agent := dial(t, client, `{"protocolVersion":1}`)
+	diff := func(text string) string {
+		return `{"sessionUpdate":"tool_call_update","toolCallId":"c","content":[{"type":"diff","path":"/w/a","newText":"` + text + `"}]}`
+	}
+	agent.Update("s", diff("A"))
+	agent.Ask("p", "session/request_permission", `{"_meta":{"agent":1},"sessionId":"s","toolCall":{"toolCallId":"c"},"options":[{"optionId":"y","name":"Yes","kind":"allow_once"}]}`)
+	agent.Update("s", diff("B"))
+	client.next(t)
+	client.next(t)
+	close(slow)
+	if r := <-asked; len(r.Changes) != 1 || *r.Changes[0].NewText != "A" {
+		t.Fatalf("asked with %+v", r.Changes)
+	}
+	agent.Expect("")
+	if c, _ := conn.ToolCalls().Get("s", "c"); *c.Changes[0].NewText != "B" {
+		t.Fatal("the request took back a later diff")
+	}
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+	if len(conn.asked) != 0 {
+		t.Fatal("kept after the answer")
+	}
+}
+
+// A load the client stopped waiting for: its history is history until the agent answers.
+func TestAbandonedLoad(t *testing.T) {
+	client := newClient()
+	conn, agent := dial(t, client, `{"protocolVersion":1}`)
+	ctx, cancel := context.WithCancel(context.Background())
+	r := async(func() (acp.LoadSessionResponse, error) {
+		return conn.LoadSession(ctx, acp.LoadSessionRequest{SessionId: "s", Cwd: "/w", McpServers: []acp.McpServer{}})
+	})
+	m := agent.Expect("session/load")
+	cancel()
+	if _, err := r(t); err == nil {
+		t.Fatal("no error")
+	}
+	child := `{"sessionUpdate":"subagent_update","sessionId":"kid","capabilities":{"cancel":{}}}`
+	agent.Update("s", child)
+	client.next(t)
+	if n, _ := conn.Subagents().Get("kid"); n.CanCancel {
+		t.Fatal("history taken for current")
+	}
+	agent.Reply(m, `{}`)
+	agent.Update("s", child)
+	client.next(t)
+	if n, _ := conn.Subagents().Get("kid"); !n.CanCancel {
+		t.Fatal("current taken for history")
+	}
+}

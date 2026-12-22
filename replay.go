@@ -6,30 +6,44 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"strconv"
 	"sync"
+
+	acp "github.com/coder/acp-go-sdk"
 )
 
 // replayedMethod is a notification acpx puts into the agent's output itself, right before the
 // response to session/load.
 const replayedMethod = "_acpx/replayed"
 
+// askedMethod is one more, right before a session/request_permission, with its parameters.
+const askedMethod = "_acpx/asked"
+
+// markKey is the _meta key under which a permission request carries its mark.
+const markKey = "github.com/k1dory/acpx/mark"
+
 // maxLine is the longest line the SDK reads; a longer one ends its connection.
 const maxLine = 10 << 20
 
-// replayMarker marks where the replay of a session/load ends. The protocol says it is the
-// response: what an update says of a subagent before it is history, after it current. The SDK
-// hands responses and notifications to different goroutines, so by the time LoadSession returns,
-// updates sent after the response may have been handled already. The marker is a notification of
-// its own in front of the response: the SDK handles it in its place among the updates.
+// replayMarker puts acpx's own notifications into the agent's output where its order matters. The
+// SDK hands responses, requests and notifications to different goroutines; notifications alone
+// are handled in order, so a notification of its own in front of a message marks its place:
 //
-// It sits on both of the agent's pipes and changes nothing else: requests pass as they are, and
-// the agent's output is looked at only while a session/load waits for its response.
+//   - The response to session/load: the protocol says what an update says of a subagent before it
+//     is history, after it current. By the time LoadSession returns, updates sent after the
+//     response may have been handled already.
+//   - A session/request_permission: it shows the tool call as it is at that point. Updates sent
+//     after it may be handled before the request is.
+//
+// It sits on both of the agent's pipes. Requests to the agent pass as they are, and of its output
+// only a permission request is changed: it gets a mark in _meta.
 type replayMarker struct {
 	w io.Writer
 	r *bufio.Reader
 
 	mu    sync.Mutex
 	loads map[string]string // request id → session id
+	asked uint64
 
 	out     []byte // read, not yet returned
 	midLine bool   // the last chunk returned ended inside a line
@@ -72,33 +86,67 @@ func (m *replayMarker) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-// fill reads the next line, or a part of one when it is long and nothing is looked for. An error
-// with data is returned again by the next read.
+// fill reads the next line; one longer than the SDK takes passes in parts. An error with data is
+// returned again by the next read.
 func (m *replayMarker) fill() error {
-	chunk, err := m.r.ReadSlice('\n')
-	start := !m.midLine
-	m.midLine = err == bufio.ErrBufferFull
-	m.mu.Lock()
-	looking := len(m.loads) > 0
-	m.mu.Unlock()
-	if !start || !looking {
-		m.out = append(m.out[:0:0], chunk...)
-		if m.midLine {
+	var line []byte
+	for {
+		chunk, err := m.r.ReadSlice('\n')
+		line = append(line, chunk...)
+		more := err == bufio.ErrBufferFull
+		if more && !m.midLine && len(line) <= maxLine {
+			continue
+		}
+		whole := !m.midLine && !more
+		m.midLine = more
+		if whole {
+			line = m.mark(line)
+		}
+		m.out = line
+		if more {
 			return nil
 		}
 		return err
 	}
-	line := bytes.Clone(chunk)
-	for err == bufio.ErrBufferFull && len(line) <= maxLine {
-		chunk, err = m.r.ReadSlice('\n')
-		line = append(line, chunk...)
+}
+
+// mark is a line with what is to go before it.
+func (m *replayMarker) mark(line []byte) []byte {
+	if bytes.Contains(line, []byte("session/request_permission")) {
+		return m.markAsked(line)
 	}
-	if m.midLine = err == bufio.ErrBufferFull; m.midLine {
-		m.out = line
-		return nil
+	m.mu.Lock()
+	looking := len(m.loads) > 0
+	m.mu.Unlock()
+	if looking {
+		return append(m.marker(line), line...)
 	}
-	m.out = append(m.marker(line), line...)
-	return err
+	return line
+}
+
+func (m *replayMarker) markAsked(line []byte) []byte {
+	var msg, params, meta map[string]json.RawMessage
+	var method string
+	if json.Unmarshal(line, &msg) != nil || json.Unmarshal(msg["method"], &method) != nil ||
+		method != "session/request_permission" || msg["id"] == nil || json.Unmarshal(msg["params"], &params) != nil || params == nil {
+		return line
+	}
+	if json.Unmarshal(params["_meta"], &meta) != nil || meta == nil {
+		meta = map[string]json.RawMessage{}
+	}
+	m.asked++
+	meta[markKey], _ = json.Marshal(strconv.FormatUint(m.asked, 10))
+	params["_meta"], _ = json.Marshal(meta)
+	msg["params"], _ = json.Marshal(params)
+	request, err := json.Marshal(msg)
+	if err != nil || len(request) >= maxLine {
+		return line
+	}
+	mark, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": askedMethod, "params": msg["params"]})
+	if err != nil {
+		return line
+	}
+	return append(append(append(mark, '\n'), request...), '\n')
 }
 
 // marker is the notification to put before line: none unless it answers a session/load.
@@ -128,4 +176,23 @@ func (o *observer) replayed(_ context.Context, params json.RawMessage) {
 	if json.Unmarshal(params, &p) == nil {
 		o.conn.subagents.endReplay(p.SessionID)
 	}
+}
+
+func permissionMark(p acp.RequestPermissionRequest) string {
+	var mark string
+	_ = p.Meta.Get(markKey, &mark)
+	return mark
+}
+
+// asked takes a permission request in its place among the updates.
+func (o *observer) asked(params json.RawMessage) error {
+	var p acp.RequestPermissionRequest
+	if err := json.Unmarshal(params, &p); err != nil {
+		return err // the SDK refuses the request itself too
+	}
+	r := permissionRequest(o.conn.calls, p)
+	o.conn.mu.Lock()
+	defer o.conn.mu.Unlock()
+	o.conn.asked[permissionMark(p)] = r
+	return nil
 }

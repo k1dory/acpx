@@ -32,7 +32,7 @@ func start(t *testing.T, version, state string) *proc.Process {
 		t.Fatal(err)
 	}
 	a, _ := r.Find("small")
-	l, err := a.Resolve(false)
+	l, err := a.Resolve(t.Context(), agents.Installed)
 	if err != nil {
 		t.Fatal(err)
 	}

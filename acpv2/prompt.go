@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
-	"slices"
 	"time"
 
 	acp "github.com/caelis-labs/acp-go-sdk"
@@ -86,11 +85,14 @@ type Turn struct {
 	sessionID  string
 	messageID  string
 	insertedAt uint64
-	// maybeEarlier: sent again, and no sign so far that the agent took it only this time.
-	maybeEarlier bool
-	done         chan struct{}
-	result       Result
-	err          error
+	sentAt     uint64 // where the session was when it was sent
+	// undecided is closed when a prompt sent again showed no sign of being taken only this time;
+	// nil when that is no question.
+	undecided chan struct{}
+	timer     *time.Timer
+	done      chan struct{}
+	result    Result
+	err       error
 }
 
 // Result is how the work a prompt started, or joined, ended.
@@ -108,16 +110,30 @@ func (t *Turn) MessageID() v2.MessageId { return v2.MessageId(t.messageID) }
 
 // Wait waits for the end of the foreground work the prompt is part of. An error is the
 // connection's, the session's (ErrSessionClosed) or ctx's; work that failed is a Result whose
-// State has the stop reason error. The end of ctx does not stop the work: Conn.Cancel does.
+// State has the stop reason error. For a prompt sent again it may be ErrUndecided. The end of ctx does not stop the work: Conn.Cancel does.
 func (t *Turn) Wait(ctx context.Context) (Result, error) {
 	select {
 	case <-t.done:
 		return t.result, t.err
 	default:
 	}
+	t.c.mu.Lock()
+	undecided := t.undecided
+	t.c.mu.Unlock()
 	select {
 	case <-t.done:
 		return t.result, t.err
+	case <-undecided:
+		t.c.mu.Lock()
+		still := t.undecided == undecided
+		if still {
+			t.undecided = nil // the next Wait waits on
+		}
+		t.c.mu.Unlock()
+		if still {
+			return Result{}, ErrUndecided
+		}
+		return t.Wait(ctx)
 	case <-ctx.Done():
 		return Result{}, context.Cause(ctx)
 	case <-t.c.Done():
@@ -175,6 +191,7 @@ func (c *Conn) Submit(ctx context.Context, s Submission) (*Turn, error) {
 	c.mu.Lock()
 	ses := c.sessionLocked(id)
 	ses.turns = append(ses.turns, t)
+	t.sentAt = ses.pos
 	c.mu.Unlock()
 	drop := func() {
 		c.mu.Lock()
@@ -244,35 +261,31 @@ func (c *Conn) taken(s *session, t *Turn, message string, retry bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	t.messageID = message
-	live := false
-	if t.insertedAt, live = s.inserted[message]; !live {
+	at, seen := s.inserted[message]
+	if !seen {
 		s.pos++
-		t.insertedAt = s.pos
+		at = s.pos
 	}
-	t.maybeEarlier = retry && !live
+	t.insertedAt = at
 	s.settle(t)
-	c.watchEarlier(s)
+	if retry && !seen && s.state.Activity == acpx.StateIdle {
+		t.undecided = make(chan struct{})
+		t.timer = time.AfterFunc(c.opts.RetrySettle, func() {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if t.undecided != nil {
+				close(t.undecided)
+				t.timer = nil
+			}
+		})
+	}
 }
 
-// watchEarlier looks after prompts sent again that the session shows no sign of working on:
-// either the agent takes such a prompt only now, and work starts, or it had it from an earlier
-// attempt and nothing more will come. Called with c.mu held each time the session is idle with
-// nothing having ended.
-func (c *Conn) watchEarlier(s *session) {
-	if s.state.Activity != acpx.StateIdle || !slices.ContainsFunc(s.turns, func(t *Turn) bool { return t.maybeEarlier }) {
-		return
+// decide: there is a sign that the agent took the prompt this time. Called with Conn.mu held.
+func (t *Turn) decide() {
+	if t.timer != nil {
+		t.timer.Stop()
+		t.timer = nil
 	}
-	at := s.pos
-	time.AfterFunc(c.opts.RetrySettle, func() {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		if s.pos != at || s.state.Activity != acpx.StateIdle {
-			return // something came since; it is watched again when that leaves it idle
-		}
-		for _, t := range slices.Clone(s.turns) {
-			if t.maybeEarlier {
-				s.finish(t, Result{State: s.state, Earlier: true}, nil)
-			}
-		}
-	})
+	t.undecided = nil
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -556,5 +557,192 @@ func TestOutbox(t *testing.T) {
 		if err := box.Remove("../s", a.Key); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+const requestC = `{"sessionId":"s","title":"?","subject":{"type":"tool_call","toolCall":{"toolCallId":"c"}},"options":[{"optionId":"y","name":"Yes","kind":"allow_once"}]}`
+
+func diffOf(path string) string {
+	return `{"sessionUpdate":"tool_call_update","toolCallId":"c","content":[{"type":"diff","changes":[{"operation":"modify","path":"` + path + `"}]}]}`
+}
+
+// A permission request shows the call as it was when it was sent: not a later diff. Updates go
+// on while a person thinks.
+func TestPermissionKeepsItsPlace(t *testing.T) {
+	asked, answer := make(chan acpx.Request, 100), make(chan struct{})
+	updates := make(chan struct{}, 200)
+	c, agent := connect(t, Options{Handler: Handler{
+		Update: func(context.Context, v2.UpdateSessionNotification) { updates <- struct{}{} },
+		Ask: func(_ context.Context, r acpx.Request) (acpx.Reply, error) {
+			asked <- r
+			<-answer
+			return acpx.Reply{OptionID: "y"}, nil
+		}}})
+	newSession(t, c, agent)
+	const many = 50 // more than the SDK handles at a time
+	for i := range many {
+		agent.Update("s", diffOf("/a"))
+		agent.Ask(fmt.Sprint("p", i), "session/request_permission", requestC)
+		agent.Update("s", diffOf("/b"))
+		for range 2 { // handled though nobody answered
+			select {
+			case <-updates:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("updates are held up after %d requests", i)
+			}
+		}
+		if call, _ := c.ToolCalls().Get("s", "c"); call.Changes[0].Path != "/b" {
+			t.Fatalf("the call is %+v", call)
+		}
+	}
+	close(answer)
+	for range many {
+		agent.Expect("")
+		if r := <-asked; len(r.Changes) != 1 || r.Changes[0].Path != "/a" {
+			t.Fatalf("asked with %+v", r.Changes)
+		}
+	}
+	// Withdrawn at once, or broken: neither holds up what follows.
+	agent.Ask("w", "session/request_permission", requestC)
+	agent.Send(`{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":"w"}}`)
+	agent.Ask("x", "session/request_permission", `{"sessionId":5}`)
+	agent.Update("s", diffOf("/c"))
+	select {
+	case <-updates:
+	case <-time.After(5 * time.Second):
+		t.Fatal("updates are held up")
+	}
+}
+
+func resumeAll(c *Conn) func(*testing.T) (Resumed, error) {
+	return async(func() (Resumed, error) {
+		return c.Resume(context.Background(), v2.ResumeSessionRequest{SessionId: "s", Cwd: "/w", ReplayFrom: ReplayAll()})
+	})
+}
+
+// History replayed while a turn runs does not end it; the state after it does.
+func TestReplayDoesNotEndATurn(t *testing.T) {
+	c, agent := connect(t, Options{})
+	r := submit(c, NewSubmission(newSession(t, c, agent), v2.TextBlock("x")))
+	agent.Reply(agent.Expect("session/prompt"), `{"messageId":"m2"}`)
+	turn := must[*Turn](t)(r(t))
+	agent.Update("s", running)
+	rr := resumeAll(c)
+	m := agent.Expect("session/resume")
+	agent.Update("s", userMessage("m1"))
+	agent.Update("s", running)
+	agent.Update("s", idle)
+	agent.Update("s", userMessage("m2"))
+	agent.Update("s", `{"sessionUpdate":"replay_complete"}`)
+	agent.Update("s", running)
+	agent.Reply(m, `{}`)
+	must[Resumed](t)(rr(t))
+	pending(t, turn)
+	agent.Update("s", idle)
+	if res := must[Result](t)(wait(turn)(t)); res.Earlier {
+		t.Fatalf("%+v", res)
+	}
+}
+
+// Sent again without the history, a prompt that shows no sign of work is not said to be done; the
+// work that starts late is still waited for.
+func TestRetryUndecided(t *testing.T) {
+	c, agent := connect(t, Options{})
+	s := NewSubmission(newSession(t, c, agent), v2.TextBlock("x"))
+	s.Attempts = 1
+	r := submit(c, s)
+	agent.Reply(agent.Expect("session/prompt"), `{"messageId":"m1"}`)
+	turn := must[*Turn](t)(r(t))
+	if _, err := wait(turn)(t); !errors.Is(err, ErrUndecided) {
+		t.Fatal(err)
+	}
+	pending(t, turn)
+	agent.Update("s", userMessage("m1"))
+	agent.Update("s", running)
+	pending(t, turn)
+	agent.Update("s", idle)
+	if res := must[Result](t)(wait(turn)(t)); res.Earlier {
+		t.Fatalf("%+v", res)
+	}
+}
+
+// A child's own state counts, for the tree and for WaitQuiet.
+func TestWaitQuietForChildren(t *testing.T) {
+	c, agent := connect(t, Options{})
+	sid := newSession(t, c, agent)
+	agent.Update("s", `{"sessionUpdate":"subagent_update","sessionId":"kid","state":{"state":"running"}}`)
+	agent.Update("s", idle)
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		if k, _ := c.Subagents().Get("kid"); k.State.Activity == acpx.StateRunning {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no child")
+		}
+	}
+	ctx, stop := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer stop()
+	if err := c.WaitQuiet(ctx, sid); err == nil {
+		t.Fatal("quiet with a child running")
+	}
+	quiet := async(func() (struct{}, error) { return struct{}{}, c.WaitQuiet(context.Background(), sid) })
+	agent.Update("kid", idle)
+	must[struct{}](t)(quiet(t))
+}
+
+// A resume the client stopped waiting for: the rest of its history is still history.
+func TestAbandonedReplay(t *testing.T) {
+	c, agent := connect(t, Options{})
+	ctx, cancel := context.WithCancel(context.Background())
+	r := async(func() (Resumed, error) {
+		return c.Resume(ctx, v2.ResumeSessionRequest{SessionId: "s", Cwd: "/w", ReplayFrom: ReplayAll()})
+	})
+	agent.Expect("session/resume")
+	cancel()
+	if _, err := r(t); err == nil {
+		t.Fatal("no error")
+	}
+	child := `{"sessionUpdate":"subagent_update","sessionId":"kid","capabilities":{"cancel":{}}}`
+	see := func(want bool) {
+		t.Helper()
+		agent.Ask("e", "session/request_permission", requestC) // answered after the updates before it
+		for {
+			m, ok := agent.Next(5 * time.Second)
+			if !ok {
+				t.Fatal("no answer")
+			}
+			if m.Method == "" {
+				break
+			}
+		}
+		if k, ok := c.Subagents().Get("kid"); !ok || k.CanCancel != want {
+			t.Fatalf("child: %+v", k)
+		}
+	}
+	agent.Update("s", child)
+	see(false)
+	agent.Update("s", `{"sessionUpdate":"replay_complete"}`)
+	agent.Update("s", child)
+	see(true)
+}
+
+// A replay from a later point does not take away what came before it.
+func TestPartialReplayKeepsCalls(t *testing.T) {
+	c, agent := connect(t, Options{})
+	newSession(t, c, agent)
+	agent.Update("s", diffOf("/a"))
+	agent.Ask("e", "session/request_permission", requestC)
+	agent.Expect("")
+	var from v2.ReplayFrom
+	if err := json.Unmarshal([]byte(`{"type":"_cursor","at":7}`), &from); err != nil {
+		t.Fatal(err)
+	}
+	r := async(func() (Resumed, error) {
+		return c.Resume(context.Background(), v2.ResumeSessionRequest{SessionId: "s", Cwd: "/w", ReplayFrom: &from})
+	})
+	agent.Reply(agent.Expect("session/resume"), `{}`)
+	must[Resumed](t)(r(t))
+	if call, ok := c.ToolCalls().Get("s", "c"); !ok || len(call.Changes) != 1 {
+		t.Fatalf("call: %+v", call)
 	}
 }

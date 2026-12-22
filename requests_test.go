@@ -264,3 +264,21 @@ func TestPermissionRequestContext(t *testing.T) {
 		t.Fatalf("context: %+v", r)
 	}
 }
+
+func TestFileLink(t *testing.T) {
+	for in, want := range map[string][2]string{
+		"/w/a b.txt":             {"a b.txt", "file:///w/a%20b.txt"},
+		`C:\work\note.txt`:       {"note.txt", "file:///C:/work/note.txt"},
+		"d:/x/../note.txt":       {"note.txt", "file:///d:/note.txt"},
+		`\\host\share\dir\a.txt`: {"a.txt", "file://host/share/dir/a.txt"},
+	} {
+		if name, uri, err := FileLink(in); err != nil || name != want[0] || uri != want[1] {
+			t.Errorf("%s: %q %q %v", in, name, uri, err)
+		}
+	}
+	for _, bad := range []string{"", "a.txt", `C:a.txt`, `C:`, `\\?\C:\a`, `\\host`, "1:/a"} {
+		if _, uri, err := FileLink(bad); err == nil {
+			t.Errorf("%q: %s", bad, uri)
+		}
+	}
+}

@@ -30,7 +30,7 @@ import (
 
 func main() {
 	name := flag.String("agent", "codex", "the agent's id or alias")
-	download := flag.Bool("download", false, "run the agent's package when it is not installed")
+	installed := flag.Bool("installed", false, "run only what is installed, download nothing")
 	list := flag.Bool("list", false, "list the agents known")
 	only1 := flag.Bool("v1", false, "do not try ACP v2")
 	flag.Parse()
@@ -39,28 +39,37 @@ func main() {
 	if *list {
 		for _, a := range agents.Builtin().All() {
 			state := "installed"
-			if _, err := a.Resolve(false); err != nil {
+			if _, err := a.Resolve(ctx, agents.Installed); err != nil {
 				state = "-"
 			}
 			fmt.Printf("%-20s %-10s %s\n", a.ID, state, strings.Join(a.Aliases, ", "))
 		}
 		return
 	}
-	if err := run(ctx, *name, strings.Join(flag.Args(), " "), *download, *only1); err != nil {
+	if err := run(ctx, *name, strings.Join(flag.Args(), " "), *installed, *only1); err != nil {
 		fmt.Fprintln(os.Stderr, "ask:", err)
 		os.Exit(1)
 	}
 }
 
-func run(ctx context.Context, name, prompt string, download, only1 bool) error {
-	agent, ok := agents.Builtin().Find(name)
+func run(ctx context.Context, name, prompt string, installed, only1 bool) error {
+	registry, source := agents.Builtin(), agents.Installed
+	if !installed {
+		var err error
+		if registry, err = agents.Latest(ctx); err != nil {
+			fmt.Fprintln(os.Stderr, "the registry of this build is used:", err)
+		}
+		source = agents.Newest
+	}
+	agent, ok := registry.Find(name)
 	if !ok {
 		return fmt.Errorf("no agent %q (see -list)", name)
 	}
-	launch, err := agent.Resolve(download)
+	launch, err := agent.Resolve(ctx, source)
 	if err != nil {
 		return err
 	}
+	fmt.Fprintln(os.Stderr, strings.Join(append(launch.Environ(), launch.Args...), " "))
 	dir, err := os.Getwd()
 	if err != nil {
 		return err

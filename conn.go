@@ -20,13 +20,15 @@ type Conn struct {
 
 	mu   sync.Mutex
 	init acp.InitializeResponse
+	// asked: permission requests as they were when they came, by their mark (replayMarker).
+	asked map[string]Request
 }
 
 // Dial connects client to an agent over its stdin and stdout. The client's methods are called
 // after Conn took the update into account: in SessionUpdate and RequestPermission, Subagents and
 // ToolCalls are already current.
 func Dial(client acp.Client, agentStdin io.Writer, agentStdout io.Reader) *Conn {
-	c := &Conn{subagents: NewSubagents(), calls: NewToolCalls(1)}
+	c := &Conn{subagents: NewSubagents(), calls: NewToolCalls(1), asked: map[string]Request{}}
 	ready := make(chan struct{})
 	pipes := newReplayMarker(agentStdin, agentStdout)
 	c.ClientSideConnection = acp.NewClientSideConnection(&observer{Client: client, conn: c, ready: ready}, pipes, pipes)
@@ -97,8 +99,15 @@ func SystemPrompt(text string) *acp.SystemPrompt {
 }
 
 // PermissionRequest describes a permission request with all that is known of its tool call: what
-// the request says and what the call's updates said before it (its diff, its command).
+// the request says and what the call's updates said before it (its diff, its command). Call it
+// in the client's RequestPermission: updates sent after the request do not change it there.
 func (c *Conn) PermissionRequest(p acp.RequestPermissionRequest) Request {
+	c.mu.Lock()
+	r, ok := c.asked[permissionMark(p)]
+	c.mu.Unlock()
+	if ok {
+		return r
+	}
 	return permissionRequest(c.calls, p)
 }
 
@@ -129,7 +138,9 @@ func (c *Conn) LoadSession(ctx context.Context, p acp.LoadSessionRequest) (r acp
 		c.calls.Forget(child.SessionID)
 	}
 	r, err = c.ClientSideConnection.LoadSession(ctx, p)
-	done(err == nil)
+	if err == nil || ctx.Err() == nil { // else the replay goes on until the agent answers
+		done(err == nil)
+	}
 	return r, err
 }
 
@@ -241,17 +252,25 @@ func (o *observer) SessionUpdate(ctx context.Context, n acp.SessionNotification)
 
 func (o *observer) RequestPermission(ctx context.Context, p acp.RequestPermissionRequest) (acp.RequestPermissionResponse, error) {
 	<-o.ready
-	_, _ = o.conn.calls.Merge(string(p.SessionId), p.ToolCall)
+	defer func() {
+		o.conn.mu.Lock()
+		defer o.conn.mu.Unlock()
+		delete(o.conn.asked, permissionMark(p))
+	}()
 	return o.Client.RequestPermission(ctx, p)
 }
 
 // The optional interfaces of a client: one it does not have answers as the SDK would.
 
 func (o *observer) HandleExtensionMethod(ctx context.Context, method string, params json.RawMessage) (any, error) {
-	if method == replayedMethod {
+	switch method {
+	case replayedMethod:
 		<-o.ready
 		o.replayed(ctx, params)
 		return nil, nil
+	case askedMethod:
+		<-o.ready
+		return nil, o.asked(params)
 	}
 	if h, ok := o.Client.(acp.ExtensionMethodHandler); ok {
 		return h.HandleExtensionMethod(ctx, method, params)

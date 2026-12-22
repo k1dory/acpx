@@ -9,6 +9,7 @@
 package acpv2
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -30,6 +31,11 @@ var ErrVersion1 = errors.New("acpv2: the agent speaks ACP version 1 only")
 
 // ErrSessionClosed: the session was closed while something waited for it.
 var ErrSessionClosed = errors.New("acpv2: session closed")
+
+// ErrUndecided: the agent has the prompt, which was sent before, and nothing tells whether its work
+// was done then or is still to start. The session's history does: Resume with ReplayAll before the
+// prompt is sent again. Turn.Wait may be called again to wait on.
+var ErrUndecided = errors.New("acpv2: the agent has the prompt; whether its work is done is not known")
 
 // codes of the protocol's errors.
 const (
@@ -64,8 +70,7 @@ type Options struct {
 	// nil: they are kept only by the caller (SubmitError.Submission).
 	Outbox Outbox
 	// RetrySettle is how long Turn.Wait waits, for a prompt sent again to a session that is idle,
-	// for a sign that the agent started work on it. Without one the prompt's work was over
-	// before (Result.Earlier). 0: 2 s.
+	// for a sign that the agent started work on it, before it returns ErrUndecided. 0: 2 s.
 	RetrySettle time.Duration
 	// Limits are the connection's bounds and logger; zero values are the SDK's defaults.
 	Limits acp.ConnectionOptions
@@ -97,7 +102,7 @@ func Connect(ctx context.Context, agentStdin io.Writer, agentStdout io.Reader, o
 	}
 	c := &Conn{opts: opts, subagents: acpx.NewSubagents(), calls: acpx.NewToolCalls(2),
 		sessions: map[string]*session{}, changed: make(chan struct{})}
-	c.order.init()
+	c.order.calls, c.order.moved = c.calls, make(chan struct{})
 	limits := opts.Limits
 	limits.RejectBatch = true
 	raw, err := acp.NewUnstartedConnection(c.handle, agentStdin, agentStdout, limits)
@@ -168,45 +173,79 @@ func (c *Conn) lost() error {
 	return acp.ErrConnectionClosed
 }
 
-// barrier makes a request from the agent wait for the updates sent before it. The SDK runs
-// requests beside the updates, and a permission request may name a tool call whose diff is in
-// the update just before.
+// barrier keeps the agent's permission requests in their place among its updates. The SDK runs
+// requests beside the updates, a limited number at a time; a permission request may name a tool
+// call whose diff is in the update just before, and is to show it as it is then, not after a
+// later update. So a request waits for the updates before it, and an update first reads the
+// permission requests before it that nobody has read yet. It never waits for one: its handler may
+// not start until a person answers another.
 type barrier struct {
+	calls    *acpx.ToolCalls
 	mu       sync.Mutex
 	received uint64
 	handled  uint64
+	unread   []*place      // permission requests, in the order of the wire
 	moved    chan struct{} // closed, and made anew, when handled grows
 }
 
-type place uint64
+// place is where a message came: after `after` notifications (itself one of them, for one).
+type place struct {
+	after  uint64
+	params json.RawMessage // a permission request's, until it is read
+	asked  acpx.Request
+	err    error
+}
 
 type placeKey struct{}
 
-func (b *barrier) init() { b.moved = make(chan struct{}) }
-
-// admit runs on the reader, in the order of the wire: a notification gets its number, a request
-// the number of the last notification before it.
-func (b *barrier) admit(ctx context.Context, _ string, _ json.RawMessage, kind acp.InboundKind) (context.Context, *acp.RequestError) {
+// admit runs on the reader, in the order of the wire.
+func (b *barrier) admit(ctx context.Context, method string, params json.RawMessage, kind acp.InboundKind) (context.Context, *acp.RequestError) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if kind == acp.InboundNotification {
 		b.received++
 	}
-	return context.WithValue(ctx, placeKey{}, place(b.received)), nil
+	p := &place{after: b.received}
+	if kind != acp.InboundNotification && method == v2.ClientMethodSessionRequestPermission {
+		p.params = bytes.Clone(params)
+		b.unread = append(b.unread, p)
+	}
+	return context.WithValue(ctx, placeKey{}, p), nil
 }
 
-func (b *barrier) done(p place) {
+// readLocked reads the permission requests that came before the notification n.
+func (b *barrier) readLocked(n uint64) {
+	for len(b.unread) > 0 && b.unread[0].after < n {
+		p := b.unread[0]
+		b.unread = b.unread[1:]
+		p.asked, p.err = acpx.ParsePermission(b.calls, p.params)
+		p.params = nil
+	}
+}
+
+// begin is called before a notification is handled, done after it.
+func (b *barrier) begin(p *place) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.handled = max(b.handled, uint64(p))
+	b.readLocked(p.after)
+}
+
+func (b *barrier) done(p *place) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.handled = max(b.handled, p.after)
 	close(b.moved)
 	b.moved = make(chan struct{})
 }
 
-func (b *barrier) wait(ctx context.Context, p place) error {
+// wait waits for the notifications before a request, and reads the permission requests up to it.
+func (b *barrier) wait(ctx context.Context, p *place) error {
 	for {
 		b.mu.Lock()
-		ok, moved := b.handled >= uint64(p), b.moved
+		ok, moved := b.handled >= p.after, b.moved
+		if ok {
+			b.readLocked(p.after + 1)
+		}
 		b.mu.Unlock()
 		if ok {
 			return nil
@@ -220,7 +259,10 @@ func (b *barrier) wait(ctx context.Context, p place) error {
 }
 
 func (c *Conn) handle(ctx context.Context, method string, params json.RawMessage) (any, *acp.RequestError) {
-	p, _ := ctx.Value(placeKey{}).(place)
+	p, _ := ctx.Value(placeKey{}).(*place)
+	if p == nil {
+		return c.view.Handle(ctx, method, params)
+	}
 	switch method {
 	case v2.ClientMethodSessionRequestPermission, v2.ClientMethodElicitationCreate:
 		if err := c.order.wait(ctx, p); err != nil {
@@ -228,6 +270,7 @@ func (c *Conn) handle(ctx context.Context, method string, params json.RawMessage
 		}
 	default:
 		if info, ok := acp.InboundInfoFromContext(ctx); !ok || info.Kind == acp.InboundNotification {
+			c.order.begin(p)
 			defer c.order.done(p)
 		}
 	}
@@ -239,17 +282,26 @@ type client struct{ c *Conn }
 
 func (h client) SessionUpdate(ctx context.Context, n v2.UpdateSessionNotification) error {
 	c, id := h.c, string(n.SessionId)
-	_, _, treeErr := c.subagents.Apply(id, n.Update)
+	_, child, treeErr := c.subagents.Apply(id, n.Update)
 	_, _, callErr := c.calls.Apply(id, n.Update)
 	stateErr := c.track(id, n.Update)
+	if child {
+		c.mu.Lock()
+		c.changedLocked()
+		c.mu.Unlock()
+	}
 	if c.opts.Handler.Update != nil {
 		c.opts.Handler.Update(ctx, n)
 	}
 	return errors.Join(treeErr, callErr, stateErr) // the SDK logs it
 }
 
-func (h client) RequestPermission(ctx context.Context, p v2.RequestPermissionRequest) (v2.RequestPermissionResponse, error) {
-	r, err := acpx.ParsePermission(h.c.calls, p)
+func (h client) RequestPermission(ctx context.Context, _ v2.RequestPermissionRequest) (v2.RequestPermissionResponse, error) {
+	at, ok := ctx.Value(placeKey{}).(*place)
+	if !ok {
+		return v2.RequestPermissionResponse{}, acp.NewInternalError(nil)
+	}
+	r, err := at.asked, at.err // read in its place
 	if err != nil {
 		return v2.RequestPermissionResponse{}, acp.NewInvalidParams(map[string]any{"error": err.Error()})
 	}

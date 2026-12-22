@@ -38,7 +38,7 @@ func open(t *testing.T, reply acpx.Reply) *harness {
 	if !ok {
 		t.Fatal("no such agent")
 	}
-	l, err := a.Resolve(false)
+	l, err := a.Resolve(t.Context(), agents.Installed)
 	if err != nil {
 		t.Skip(err)
 	}

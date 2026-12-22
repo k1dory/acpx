@@ -88,27 +88,122 @@ func fakeCommands(t *testing.T, names ...string) string {
 	return dir
 }
 
-// The installed agent comes first; a package is run only when that was allowed.
+func write(t *testing.T, file, text string, mode os.FileMode) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte(text), mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Nothing is downloaded with Installed; Newest takes the package when there is no agent, or an
+// older one.
 func TestResolve(t *testing.T) {
+	ctx := context.Background()
 	a := Agent{ID: "x", Name: "X", Installed: Launch{Args: []string{"xcli", "acp"}, Env: map[string]string{"X": "1"}},
-		Package: &Package{Runner: "npx", Spec: "x@1.0.0", Args: []string{"acp"}, Env: map[string]string{"P": "1"}}}
+		Version: "2.10.0", Package: &Package{Runner: "npx", Spec: "@x/cli@2.10.0", Args: []string{"acp"}, Env: map[string]string{"P": "1"}}}
 	dir := fakeCommands(t, "npx")
-	_, err := a.Resolve(false)
+	_, err := a.Resolve(ctx, Installed)
 	var missing *NotInstalledError
-	if !errors.As(err, &missing) || !slices.Equal(missing.Missing, []string{"xcli"}) || !strings.Contains(err.Error(), "x@1.0.0") {
+	if !errors.As(err, &missing) || !slices.Equal(missing.Missing, []string{"xcli"}) || !strings.Contains(err.Error(), "@x/cli@2.10.0") {
 		t.Fatalf("not installed: %v", err)
 	}
-	l, err := a.Resolve(true)
-	if err != nil || !slices.Equal(l.Args, []string{filepath.Join(dir, "npx"), "-y", "x@1.0.0", "acp"}) || l.Env["P"] != "1" {
+	isPackage := func(l Launch, err error) bool {
+		return err == nil && slices.Equal(l.Args, []string{filepath.Join(dir, "npx"), "-y", "@x/cli@2.10.0", "acp"}) && l.Env["P"] == "1"
+	}
+	isInstalled := func(l Launch, err error) bool {
+		return err == nil && slices.Equal(l.Args, []string{filepath.Join(dir, "xcli"), "acp"}) && l.Env["X"] == "1"
+	}
+	if l, err := a.Resolve(ctx, Newest); !isPackage(l, err) {
 		t.Fatalf("package: %+v %v", l, err)
 	}
-	dir = fakeCommands(t, "npx", "xcli")
-	if l, err = a.Resolve(true); err != nil || !slices.Equal(l.Args, []string{filepath.Join(dir, "xcli"), "acp"}) || l.Env["X"] != "1" {
-		t.Fatalf("installed: %+v %v", l, err)
+
+	// As npm installs it: a link into the package.
+	pkg := filepath.Join(t.TempDir(), "node_modules", "@x", "cli")
+	write(t, filepath.Join(pkg, "dist", "index.js"), "#!/bin/sh\n", 0o755)
+	if err := os.Symlink(filepath.Join(pkg, "dist", "index.js"), filepath.Join(dir, "xcli")); err != nil {
+		t.Fatal(err)
+	}
+	for version, newest := range map[string]func(Launch, error) bool{"2.9.1": isPackage, "2.10.0": isInstalled, "2.11.0": isInstalled, "": isInstalled} {
+		write(t, filepath.Join(pkg, "package.json"), `{"name":"@x/cli","version":"`+version+`"}`, 0o644)
+		if l, err := a.Resolve(ctx, Newest); !newest(l, err) {
+			t.Errorf("newest with %q installed: %+v %v", version, l, err)
+		}
+		if l, err := a.Resolve(ctx, Installed); !isInstalled(l, err) {
+			t.Errorf("installed %q: %+v %v", version, l, err)
+		}
+	}
+	// An older one is better than none when there is no npx.
+	write(t, filepath.Join(pkg, "package.json"), `{"name":"@x/cli","version":"1.0.0"}`, 0o644)
+	if err := os.Remove(filepath.Join(dir, "npx")); err != nil {
+		t.Fatal(err)
+	}
+	if l, err := a.Resolve(ctx, Newest); !isInstalled(l, err) {
+		t.Fatalf("without npx: %+v %v", l, err)
 	}
 	a.Needs = []string{"engine"}
-	if _, err = a.Resolve(true); !errors.As(err, &missing) || !slices.Equal(missing.Missing, []string{"engine"}) {
+	if _, err = a.Resolve(ctx, Newest); !errors.As(err, &missing) || !slices.Equal(missing.Missing, []string{"engine"}) {
 		t.Fatalf("needs: %v", err)
+	}
+}
+
+// An installed adapter runs the CLI installed by itself when that is newer than the one the
+// adapter brings, unless the environment names one.
+func TestEngine(t *testing.T) {
+	ctx := context.Background()
+	a, _ := Builtin().Find("codex")
+	if a.Engine == nil {
+		t.Fatal("no engine")
+	}
+	dir := fakeCommands(t)
+	t.Setenv("CODEX_PATH", "")
+	pkg := filepath.Join(t.TempDir(), "node_modules", "@agentclientprotocol", "codex-acp")
+	write(t, filepath.Join(pkg, "dist", "index.js"), "#!/bin/sh\n", 0o755)
+	write(t, filepath.Join(pkg, "package.json"), `{"name":"@agentclientprotocol/codex-acp","version":"2.5.0"}`, 0o644)
+	if err := os.Symlink(filepath.Join(pkg, "dist", "index.js"), filepath.Join(dir, "codex-acp")); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(dir, "codex"), "#!/bin/sh\necho codex-cli 0.179.0\n", 0o755)
+	brings := func(at, version string) {
+		write(t, filepath.Join(at, "@openai", "codex", "package.json"), `{"name":"@openai/codex","version":"`+version+`"}`, 0o644)
+	}
+	path := func() string {
+		t.Helper()
+		l, err := a.Resolve(ctx, Installed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l.Env["CODEX_PATH"]
+	}
+	if p := path(); p != "" {
+		t.Fatalf("with nothing to compare: %q", p)
+	}
+	brings(filepath.Dir(filepath.Dir(pkg)), "0.165.0") // beside the adapter
+	if p := path(); p != filepath.Join(dir, "codex") {
+		t.Fatalf("older one brought: %q", p)
+	}
+	brings(filepath.Join(pkg, "node_modules"), "0.180.0") // the adapter's own comes first
+	if p := path(); p != "" {
+		t.Fatalf("newer one brought: %q", p)
+	}
+	brings(filepath.Join(pkg, "node_modules"), "0.165.0")
+	t.Setenv("CODEX_PATH", "/my/codex")
+	if p := path(); p != "" {
+		t.Fatalf("the user's choice is replaced: %q", p)
+	}
+}
+
+func TestNewer(t *testing.T) {
+	for _, c := range []struct {
+		a, b string
+		want bool
+	}{{"0.179.0", "0.165.0", true}, {"2.10.0", "2.9.9", true}, {"1.0.0", "1.0.0", false}, {"1.0.0", "1.0.0-rc.1", true},
+		{"1.0.0-rc.1", "1.0.0", false}, {"1.2", "1.1.9", true}, {"", "1.0.0", false}, {"1.0.0", "", false}, {"x", "1.0.0", false}} {
+		if newer(c.a, c.b) != c.want {
+			t.Errorf("newer(%q, %q) = %v", c.a, c.b, !c.want)
+		}
 	}
 }
 

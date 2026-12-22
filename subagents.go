@@ -100,6 +100,7 @@ type Subagents struct {
 	nodes   map[string]*Subagent
 	order   []string
 	reopens map[string]*reopen // by the session being loaded or resumed
+	ended   bool               // the connection did: nothing is confirmed any more
 }
 
 // reopen is a session/load or session/resume in progress.
@@ -114,8 +115,8 @@ func NewSubagents() *Subagents {
 }
 
 // Apply takes one session update (an SDK SessionUpdate of either version, or its JSON); sessionID
-// is the session the update was sent for. For a subagent_update the result is the child it is
-// about, after it. ok is false for every other update.
+// is the session the update was sent for. For a subagent_update, and a state_update of a child's
+// own, the result is the child it is about, after it. ok is false for every other update.
 //
 // An update that would break the tree (a child of itself, a second parent, a cycle) changes
 // nothing and is an error.
@@ -132,6 +133,21 @@ func (s *Subagents) Apply(sessionID string, update any) (child Subagent, ok bool
 			r.live[sessionID] = true
 		}
 		return Subagent{}, false, nil
+	case "state_update":
+		state, err := ParseState(b)
+		if err != nil {
+			return Subagent{}, false, err
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		n := s.nodes[sessionID]
+		if n == nil {
+			return Subagent{}, false, nil
+		}
+		if s.currentLocked(sessionID) {
+			n.State = state
+		}
+		return n.clone(), true, nil
 	case "subagent_update":
 	default:
 		return Subagent{}, false, nil
@@ -177,7 +193,7 @@ func (s *Subagents) Apply(sessionID string, update any) (child Subagent, ok bool
 	w.Directories.apply(&n.AdditionalDirectories, true)
 	// What a replay says of a child's state and capabilities is history: it neither shows the
 	// child working nor lets the client cancel it.
-	if r := s.reopens[s.rootLocked(sessionID)]; r == nil || !r.replay || r.live[sessionID] {
+	if s.currentLocked(sessionID) {
 		if w.Capabilities.set {
 			n.CanCancel = w.Capabilities.value.Cancel != nil
 		}
@@ -188,10 +204,19 @@ func (s *Subagents) Apply(sessionID string, update any) (child Subagent, ok bool
 	return n.clone(), true, nil
 }
 
+// currentLocked: what an update sent for the session says holds now. It does not in a replay, nor
+// once the connection ended (updates received before that may still be handled after it).
+func (s *Subagents) currentLocked(sessionID string) bool {
+	r := s.reopens[s.rootLocked(sessionID)]
+	return !s.ended && (r == nil || !r.replay || r.live[sessionID])
+}
+
 // Reopen is to be called before session/load or session/resume is sent for a session: what was
 // known of its children's state and capabilities no longer holds. replay: the agent replays the
 // history (session/load, or session/resume with replayFrom); until the replay ends the updates
-// do not say what is current. done is to be called with the request's outcome.
+// do not say what is current. done is to be called with the
+// agent's answer; when the client stops waiting for it during a replay, done is not to be called:
+// the rest of the history is still to come.
 func (s *Subagents) Reopen(sessionID string, replay bool) (done func(ok bool)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -227,10 +252,11 @@ func (s *Subagents) discardLocked(sessionID string) {
 }
 
 // Disconnected is to be called when the connection ended: no child's activity or capability is
-// confirmed any more. The tree stays.
+// confirmed any more, nor by updates applied after it. The tree stays.
 func (s *Subagents) Disconnected() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.ended = true
 	for _, n := range s.nodes {
 		n.State, n.CanCancel = State{}, false
 	}

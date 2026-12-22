@@ -30,13 +30,26 @@ func PromptBlocks(text string, files []string) ([]acp.ContentBlock, error) {
 	return blocks, nil
 }
 
-// FileLink is the name and file:// URI of an absolute path in the agent's file system.
+// FileLink is the name and file:// URI of an absolute path in the agent's file system, which may
+// be another system's than the client's: /…, C:\… and \\host\share\… are taken on each.
 func FileLink(file string) (name, uri string, err error) {
-	if !strings.HasPrefix(file, "/") {
+	u := url.URL{Scheme: "file"}
+	slashed := strings.ReplaceAll(file, `\`, "/")
+	switch {
+	case strings.HasPrefix(file, "/"):
+		u.Path = path.Clean(file)
+	case len(file) > 2 && file[1] == ':' && slashed[2] == '/' && (file[0]|0x20 >= 'a' && file[0]|0x20 <= 'z'):
+		u.Path = "/" + file[:2] + path.Clean(slashed[2:])
+	case strings.HasPrefix(file, `\\`): // \\host\share\…
+		host, rest, _ := strings.Cut(slashed[2:], "/")
+		if host == "" || host == "?" || host == "." || rest == "" {
+			return "", "", fmt.Errorf("acpx: attached file %q: only drive and \\\\host\\share paths are taken", file)
+		}
+		u.Host, u.Path = host, path.Clean("/"+rest)
+	default:
 		return "", "", fmt.Errorf("acpx: attached file %q is not an absolute path", file)
 	}
-	file = path.Clean(file)
-	return path.Base(file), (&url.URL{Scheme: "file", Path: file}).String(), nil
+	return path.Base(u.Path), u.String(), nil
 }
 
 // MaxImage is the largest image ReadImage takes. In base64 it leaves room for the rest of the

@@ -23,8 +23,9 @@ ACP v2 is a preview: `acpv2` may change with it.
 ## A prompt over ACP v2
 
 ```go
-agent, _ := agents.Builtin().Find("claude")
-launch, err := agent.Resolve(false) // true: also run its npx/uvx package when it is not installed
+registry, err := agents.Latest(ctx) // agents.Builtin(): the versions this release knows
+agent, _ := registry.Find("claude")
+launch, err := agent.Resolve(ctx, agents.Newest) // agents.Installed: download nothing
 p, err := proc.Start(launch, proc.Options{Dir: dir})
 defer p.Stop(context.Background())
 
@@ -64,7 +65,9 @@ says what is known:
 
 With an `Outbox` the submission is on disk before it is sent and until the agent has it, so it
 also survives a crash of the client: `Outbox.List` gives what is left. Nothing is sent again on
-its own. `Result.Earlier` says that the agent had done the work on an earlier attempt.
+its own. Resume with `ReplayAll()` before sending again: `Result.Earlier` then says that the agent
+had done the work on an earlier attempt. Without the history `Turn.Wait` may answer
+`ErrUndecided` rather than guess.
 
 The guarantee is the agent's: it need not keep a message it handles by itself, such as a slash
 command, once the connection is lost.
@@ -99,18 +102,11 @@ registry.Add(agents.Agent{ID: "mine", Name: "Mine", Installed: agents.Launch{Arg
 agents.Fetch(ctx, http.DefaultClient, agents.RegistryURL) // the registry as it is today
 ```
 
-`Resolve` takes the installed agent. It downloads and runs a package only when told to, at the
-version of the registry in use, and never downloads binaries.
+`Resolve` with `Newest` takes the installed agent, or its npx/uvx package when the registry has a
+newer version or nothing is installed. That downloads and runs the package's code; with
+`Installed` nothing is downloaded. Binaries never are.
 
-Checked with the agents themselves on 2026-12-22: claude-agent-acp 0.109.0 (v2: a prompt, a
-retry after a restart, a declined edit, a subagent; v1: a declined edit, a subagent), codex-acp 2.5.0 (v2: a prompt; v1: connecting), OpenCode 2.6.0 (v1: connecting). The commands of the others come
-from the registry and their documentation and were not run.
-
-codex-acp brings a Codex of its own, which may be older than the one installed and not know a
-newer model ("not supported when using Codex with a ChatGPT account"). Update the adapter, or
-set `CODEX_PATH` to the installed `codex` in its environment.
-
-## Development
+An adapter such as ## Development
 
 ```sh
 go vet ./... && go test -race ./... # with integration tests against a small agent process

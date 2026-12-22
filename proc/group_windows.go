@@ -2,10 +2,14 @@ package proc
 
 import (
 	"os/exec"
+	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
+
+// resumeProcess resumes all of a process's threads; os/exec keeps no handle of the first.
+var resumeProcess = windows.NewLazySystemDLL("ntdll.dll").NewProc("NtResumeProcess")
 
 // group is a job object that ends its processes when it is closed.
 type group struct{ job windows.Handle }
@@ -22,13 +26,19 @@ func (g *group) start(cmd *exec.Cmd) error {
 		_ = windows.CloseHandle(job)
 		return err
 	}
+	// Suspended until it is in the job: what it starts is then in the job too.
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_SUSPENDED}
 	if err := cmd.Start(); err != nil {
 		_ = windows.CloseHandle(job)
 		return err
 	}
-	h, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(cmd.Process.Pid))
+	h, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE|windows.PROCESS_SUSPEND_RESUME, false, uint32(cmd.Process.Pid))
 	if err == nil {
-		err = windows.AssignProcessToJobObject(job, h)
+		if err = windows.AssignProcessToJobObject(job, h); err == nil {
+			if status, _, _ := resumeProcess.Call(uintptr(h)); status != 0 {
+				err = windows.NTStatus(status)
+			}
+		}
 		_ = windows.CloseHandle(h)
 	}
 	if err != nil {
