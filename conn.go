@@ -5,86 +5,270 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"sync"
 
 	acp "github.com/coder/acp-go-sdk"
 )
 
-// Conn is the client side of one ACP connection: the SDK's connection (every method it has is
-// Conn's) over a Wire, plus the calls the SDK does not type.
+// Conn is the client side of one ACP v1 connection: the SDK's connection (every method it has is
+// Conn's) that also keeps the session's subagents and tool calls, and refuses to send for a
+// subagent's session what the protocol does not allow. See package acpv2 for ACP v2.
 type Conn struct {
 	*acp.ClientSideConnection
-	Wire *Wire
+	subagents *Subagents
+	calls     *ToolCalls
+
+	mu   sync.Mutex
+	init acp.InitializeResponse
 }
 
-// Dial connects client to an agent over its stdin and stdout through a Wire. A client that calls
-// Wire.Classify needs the Wire before the connection starts delivering updates: it makes the Wire
-// with NewWire and connects with Wire.Connect instead.
-func Dial(client acp.Client, agentStdin io.Writer, agentStdout io.Reader, opts WireOptions) *Conn {
-	return NewWire(agentStdin, agentStdout, opts).Connect(client)
+// Dial connects client to an agent over its stdin and stdout. The client's methods are called
+// after Conn took the update into account: in SessionUpdate and RequestPermission, Subagents and
+// ToolCalls are already current.
+func Dial(client acp.Client, agentStdin io.Writer, agentStdout io.Reader) *Conn {
+	c := &Conn{subagents: NewSubagents(), calls: NewToolCalls(1)}
+	ready := make(chan struct{})
+	pipes := newReplayMarker(agentStdin, agentStdout)
+	c.ClientSideConnection = acp.NewClientSideConnection(&observer{Client: client, conn: c, ready: ready}, pipes, pipes)
+	close(ready)
+	go func() {
+		<-c.Done()
+		c.subagents.Disconnected()
+	}()
+	return c
 }
 
-// Connect starts the SDK's client-side connection for client over the Wire.
-func (x *Wire) Connect(client acp.Client) *Conn {
-	return &Conn{ClientSideConnection: acp.NewClientSideConnection(client, x, x), Wire: x}
-}
-
-// SteerMethod is the steering extension (claude-agent-acp, codex-acp): a message joins the turn in
-// progress instead of waiting for it to end.
-const SteerMethod = "_session/steering"
-
-// SteerOutcome is what became of a steered message.
-type SteerOutcome string
-
-const (
-	// SteerInjected: the message joined the turn in progress.
-	SteerInjected SteerOutcome = "injected"
-	// SteerPromptRequired: no turn was running; the message was not taken and is to be sent as a
-	// prompt of its own.
-	SteerPromptRequired SteerOutcome = "promptRequired"
-	// SteerStartedNewTurn: the agent started a turn with the message itself (an agent that ignores
-	// idleBehavior). Its end is not the end of any prompt the client sent.
-	SteerStartedNewTurn SteerOutcome = "startedNewTurn"
-)
-
-// Steer sends text into the turn in progress of a session. It asks the agent not to start a turn
-// of its own when none is running (idleBehavior promptRequired), so the client keeps every turn a
-// prompt it sent. An agent without steering (Wire.Steering false) is not asked: the result is
-// SteerPromptRequired.
-func (c *Conn) Steer(ctx context.Context, sessionID acp.SessionId, text string) (SteerOutcome, error) {
-	if !c.Wire.Steering() {
-		return SteerPromptRequired, nil
+// ClientCapabilities is what a client built on acpx can take beyond the baseline: notices,
+// compaction, subagents, plans by id and boolean options. The file system, terminals and
+// elicitation are the client's own to declare.
+func ClientCapabilities() acp.ClientCapabilities {
+	return acp.ClientCapabilities{
+		Plan:      &acp.PlanCapabilities{},
+		Subagents: &acp.SubagentCapabilities{},
+		Session: &acp.ClientSessionCapabilities{
+			Notices:       &acp.NoticeCapabilities{},
+			Compaction:    &acp.CompactionCapabilities{},
+			ConfigOptions: &acp.SessionConfigOptionsCapabilities{Boolean: &acp.BooleanConfigOptionCapabilities{}},
+		},
 	}
-	raw, err := c.CallExtension(ctx, SteerMethod, map[string]any{
-		"sessionId": sessionID,
-		"prompt":    []acp.ContentBlock{acp.TextBlock(text)},
-		"_meta":     map[string]any{"steering": map[string]any{"idleBehavior": "promptRequired"}},
-	})
+}
+
+// Subagents is the tree of the connection's child sessions.
+func (c *Conn) Subagents() *Subagents { return c.subagents }
+
+// ToolCalls is the connection's tool calls as they are now.
+func (c *Conn) ToolCalls() *ToolCalls { return c.calls }
+
+// Agent is the agent's answer to initialize (zero before it).
+func (c *Conn) Agent() acp.InitializeResponse {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.init
+}
+
+// Initialize negotiates the connection and keeps the agent's answer.
+func (c *Conn) Initialize(ctx context.Context, p acp.InitializeRequest) (acp.InitializeResponse, error) {
+	r, err := c.ClientSideConnection.Initialize(ctx, p)
 	if err != nil {
-		return "", err
+		return r, err
 	}
-	var resp struct {
-		Outcome SteerOutcome `json:"outcome"`
+	if r.ProtocolVersion != acp.ProtocolVersionNumber {
+		return r, fmt.Errorf("acpx: the agent speaks ACP version %d, this connection version %d", r.ProtocolVersion, acp.ProtocolVersionNumber)
 	}
-	if err := json.Unmarshal(raw, &resp); err != nil {
-		return "", fmt.Errorf("%s: %w", SteerMethod, err)
-	}
-	return resp.Outcome, nil
+	c.mu.Lock()
+	c.init = r
+	c.mu.Unlock()
+	return r, nil
 }
 
-// SessionMeta is the _meta of a session request (new, load, resume): the caller's free-form
-// metadata (claude-agent-acp reads claudeCode.options from it: maxTurns, maxBudgetUsd…) and, when
-// the agent takes one, the system prompt (moved to the request's systemPrompt by the Wire).
-// nil when there is neither.
-func SessionMeta(meta map[string]any, systemPrompt string) map[string]any {
-	if len(meta) == 0 && systemPrompt == "" {
+// TakesSystemPrompt reports whether the agent takes the client's instructions as a system prompt
+// (SystemPrompt). An agent that does not ignores them: give them another way.
+func (c *Conn) TakesSystemPrompt() bool {
+	return c.Agent().AgentCapabilities.SessionCapabilities.SystemPrompt != nil
+}
+
+// SystemPrompt is a session request's system prompt: text added to the agent's own instructions.
+// nil for no text.
+func SystemPrompt(text string) *acp.SystemPrompt {
+	if text == "" {
 		return nil
 	}
-	out := make(map[string]any, len(meta)+1)
-	for k, v := range meta {
-		out[k] = v
+	return &acp.SystemPrompt{Mode: acp.SystemPromptModeAppend, Content: []acp.ContentBlock{acp.TextBlock(text)}}
+}
+
+// PermissionRequest describes a permission request with all that is known of its tool call: what
+// the request says and what the call's updates said before it (its diff, its command).
+func (c *Conn) PermissionRequest(p acp.RequestPermissionRequest) Request {
+	return permissionRequest(c.calls, p)
+}
+
+// Prompt sends a prompt and returns when its turn ends.
+func (c *Conn) Prompt(ctx context.Context, p acp.PromptRequest) (r acp.PromptResponse, err error) {
+	if err := c.subagents.Permit(acp.AgentMethodSessionPrompt, string(p.SessionId)); err != nil {
+		return r, err
 	}
-	if systemPrompt != "" {
-		out[SystemPromptMetaKey] = systemPrompt
+	return c.ClientSideConnection.Prompt(ctx, p)
+}
+
+// Cancel stops a session's work; a subagent's only when it takes that (Subagent.CanCancel).
+func (c *Conn) Cancel(ctx context.Context, p acp.CancelNotification) error {
+	if err := c.subagents.Permit(acp.AgentMethodSessionCancel, string(p.SessionId)); err != nil {
+		return err
 	}
-	return out
+	return c.ClientSideConnection.Cancel(ctx, p)
+}
+
+// LoadSession continues a session and replays its history.
+func (c *Conn) LoadSession(ctx context.Context, p acp.LoadSessionRequest) (r acp.LoadSessionResponse, err error) {
+	if err := c.subagents.Permit(acp.AgentMethodSessionLoad, string(p.SessionId)); err != nil {
+		return r, err
+	}
+	done := c.subagents.Reopen(string(p.SessionId), true)
+	c.calls.Forget(string(p.SessionId)) // the replay tells them again
+	for _, child := range c.subagents.Descendants(string(p.SessionId)) {
+		c.calls.Forget(child.SessionID)
+	}
+	r, err = c.ClientSideConnection.LoadSession(ctx, p)
+	done(err == nil)
+	return r, err
+}
+
+// ResumeSession continues a session without its history.
+func (c *Conn) ResumeSession(ctx context.Context, p acp.ResumeSessionRequest) (r acp.ResumeSessionResponse, err error) {
+	if err := c.subagents.Permit(acp.AgentMethodSessionResume, string(p.SessionId)); err != nil {
+		return r, err
+	}
+	done := c.subagents.Reopen(string(p.SessionId), false)
+	r, err = c.ClientSideConnection.ResumeSession(ctx, p)
+	done(err == nil)
+	return r, err
+}
+
+// CloseSession ends a session and its subagents on the agent's side.
+func (c *Conn) CloseSession(ctx context.Context, p acp.CloseSessionRequest) (r acp.CloseSessionResponse, err error) {
+	if err := c.subagents.Permit(acp.AgentMethodSessionClose, string(p.SessionId)); err != nil {
+		return r, err
+	}
+	if r, err = c.ClientSideConnection.CloseSession(ctx, p); err == nil {
+		c.calls.Forget(c.subagents.Forget(string(p.SessionId))...)
+	}
+	return r, err
+}
+
+// DeleteSession deletes a session from the agent's list.
+func (c *Conn) DeleteSession(ctx context.Context, p acp.DeleteSessionRequest) (r acp.DeleteSessionResponse, err error) {
+	if err := c.subagents.Permit(acp.AgentMethodSessionDelete, string(p.SessionId)); err != nil {
+		return r, err
+	}
+	return c.ClientSideConnection.DeleteSession(ctx, p)
+}
+
+// SetSessionMode changes a session's mode.
+func (c *Conn) SetSessionMode(ctx context.Context, p acp.SetSessionModeRequest) (r acp.SetSessionModeResponse, err error) {
+	if err := c.subagents.Permit(acp.AgentMethodSessionSetMode, string(p.SessionId)); err != nil {
+		return r, err
+	}
+	return c.ClientSideConnection.SetSessionMode(ctx, p)
+}
+
+// SetSessionConfigOption changes one of a session's options.
+func (c *Conn) SetSessionConfigOption(ctx context.Context, p acp.SetSessionConfigOptionRequest) (r acp.SetSessionConfigOptionResponse, err error) {
+	var id acp.SessionId
+	switch {
+	case p.ValueId != nil:
+		id = p.ValueId.SessionId
+	case p.Boolean != nil:
+		id = p.Boolean.SessionId
+	}
+	if err := c.subagents.Permit(acp.AgentMethodSessionSetConfigOption, string(id)); err != nil {
+		return r, err
+	}
+	return c.ClientSideConnection.SetSessionConfigOption(ctx, p)
+}
+
+// UnstableForkSession is the SDK's, refused for a subagent's session.
+func (c *Conn) UnstableForkSession(ctx context.Context, p acp.UnstableForkSessionRequest) (r acp.UnstableForkSessionResponse, err error) {
+	if err := c.subagents.Permit(acp.AgentMethodSessionFork, string(p.SessionId)); err != nil {
+		return r, err
+	}
+	return c.ClientSideConnection.UnstableForkSession(ctx, p)
+}
+
+// UnstableSetSessionTitle is the SDK's, refused for a subagent's session.
+func (c *Conn) UnstableSetSessionTitle(ctx context.Context, p acp.UnstableSetSessionTitleRequest) (r acp.UnstableSetSessionTitleResponse, err error) {
+	if err := c.subagents.Permit(acp.AgentMethodSessionSetTitle, string(p.SessionId)); err != nil {
+		return r, err
+	}
+	return c.ClientSideConnection.UnstableSetSessionTitle(ctx, p)
+}
+
+// UnstableArchiveSession is the SDK's, refused for a subagent's session.
+func (c *Conn) UnstableArchiveSession(ctx context.Context, p acp.UnstableArchiveSessionRequest) (r acp.UnstableArchiveSessionResponse, err error) {
+	if err := c.subagents.Permit(acp.AgentMethodSessionArchive, string(p.SessionId)); err != nil {
+		return r, err
+	}
+	return c.ClientSideConnection.UnstableArchiveSession(ctx, p)
+}
+
+// UnstableUnarchiveSession is the SDK's, refused for a subagent's session.
+func (c *Conn) UnstableUnarchiveSession(ctx context.Context, p acp.UnstableUnarchiveSessionRequest) (r acp.UnstableUnarchiveSessionResponse, err error) {
+	if err := c.subagents.Permit(acp.AgentMethodSessionUnarchive, string(p.SessionId)); err != nil {
+		return r, err
+	}
+	return c.ClientSideConnection.UnstableUnarchiveSession(ctx, p)
+}
+
+// observer is the client the SDK sees: the user's, with the connection's trackers in front.
+type observer struct {
+	acp.Client
+	conn  *Conn
+	ready <-chan struct{} // the Conn is whole
+}
+
+func (o *observer) SessionUpdate(ctx context.Context, n acp.SessionNotification) error {
+	<-o.ready
+	// An update the trackers refuse (a broken tree) is still the client's to see.
+	_, _, treeErr := o.conn.subagents.Apply(string(n.SessionId), n.Update)
+	_, _, callErr := o.conn.calls.Apply(string(n.SessionId), n.Update)
+	if err := o.Client.SessionUpdate(ctx, n); err != nil {
+		return err
+	}
+	if treeErr != nil {
+		return treeErr // the SDK logs it
+	}
+	return callErr
+}
+
+func (o *observer) RequestPermission(ctx context.Context, p acp.RequestPermissionRequest) (acp.RequestPermissionResponse, error) {
+	<-o.ready
+	_, _ = o.conn.calls.Merge(string(p.SessionId), p.ToolCall)
+	return o.Client.RequestPermission(ctx, p)
+}
+
+// The optional interfaces of a client: one it does not have answers as the SDK would.
+
+func (o *observer) HandleExtensionMethod(ctx context.Context, method string, params json.RawMessage) (any, error) {
+	if method == replayedMethod {
+		<-o.ready
+		o.replayed(ctx, params)
+		return nil, nil
+	}
+	if h, ok := o.Client.(acp.ExtensionMethodHandler); ok {
+		return h.HandleExtensionMethod(ctx, method, params)
+	}
+	return nil, acp.NewMethodNotFound(method)
+}
+
+func (o *observer) UnstableAuthStatusUpdate(ctx context.Context, p acp.UnstableAuthStatusUpdateNotification) error {
+	if h, ok := o.Client.(acp.ClientUnstableAuthStatusUpdate); ok {
+		return h.UnstableAuthStatusUpdate(ctx, p)
+	}
+	return acp.NewMethodNotFound(acp.ClientMethodAuthStatusUpdate)
+}
+
+func (o *observer) UnstableMessageMcp(ctx context.Context, p acp.UnstableMessageMcpRequest) (acp.UnstableMessageMcpResponse, error) {
+	if h, ok := o.Client.(acp.ClientUnstableMessageMcp); ok {
+		return h.UnstableMessageMcp(ctx, p)
+	}
+	return acp.UnstableMessageMcpResponse{}, acp.NewMethodNotFound(acp.ClientMethodMcpMessage)
 }
