@@ -133,6 +133,9 @@ func (t *Turn) Wait(ctx context.Context) (Result, error) {
 	}
 }
 
+// writeGrace is how long a prompt's write may go on after the end of Submit's context.
+const writeGrace = time.Second
+
 // Submit sends a prompt and returns when the agent took it, which is before its work ends
 // (Turn.Wait). It may be sent while the session works: the agent takes it at once or holds it,
 // and Submit waits with it. An error is a *SubmitError.
@@ -156,6 +159,9 @@ func (c *Conn) Submit(ctx context.Context, s Submission) (*Turn, error) {
 		return fail(NotSent, err)
 	}
 	defer req.Abandon()
+	if ctx.Err() != nil {
+		return fail(NotSent, context.Cause(ctx))
+	}
 	retry := s.Attempts > 0
 	s.Attempts++
 	if c.opts.Outbox != nil {
@@ -184,7 +190,13 @@ func (c *Conn) Submit(ctx context.Context, s Submission) (*Turn, error) {
 		}
 		return nil
 	})
-	if err := req.Dispatch(ctx, acp.DispatchOptions{}); err != nil {
+	// A write that began is let finish: only a request that was dispatched can be withdrawn.
+	writeCtx, stopWrite := context.WithCancelCause(context.WithoutCancel(ctx))
+	defer stopWrite(nil)
+	defer context.AfterFunc(ctx, func() {
+		time.AfterFunc(writeGrace, func() { stopWrite(context.Cause(ctx)) })
+	})()
+	if err := req.Dispatch(writeCtx, acp.DispatchOptions{}); err != nil {
 		drop()
 		if acp.RequestMayHaveBeenSubmitted(err) {
 			return fail(Unknown, err)

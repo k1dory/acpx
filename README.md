@@ -110,7 +110,9 @@ from the registry and their documentation and were not run.
 ## Development
 
 ```sh
-go vet ./... && go test -race ./...
+go vet ./... && go test -race ./... # with integration tests against a small agent process
+# agents of the registry, downloaded and initialized; no account needed (CI does this)
+ACPX_REGISTRY_AGENTS=claude,codex go test -tags registry -v ./internal/integration
 # with an installed agent and its account; a few short prompts
 ACPX_LIVE_AGENT=claude ACPX_LIVE_MODEL=haiku ACPX_LIVE_MODE=default go test -tags live -v ./internal/live
 ```

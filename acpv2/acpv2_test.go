@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -306,6 +307,52 @@ func TestDelivery(t *testing.T) {
 
 	_ = c.Close()
 	_, err = c.Submit(context.Background(), NewSubmission(sid, v2.TextBlock("x")))
+	submitError(t, err, NotSent)
+}
+
+type slowWriter struct {
+	io.Writer
+	slow chan time.Duration // for the writes to come, after the agent has the message
+}
+
+func (w slowWriter) Write(b []byte) (int, error) {
+	n, err := w.Writer.Write(b)
+	select {
+	case d := <-w.slow:
+		time.Sleep(d)
+	default:
+	}
+	return n, err
+}
+
+// A prompt cancelled while it is being written is withdrawn all the same; a write that does not
+// end does not hold Submit.
+func TestCancelDuringWrite(t *testing.T) {
+	agent, stdin, stdout := agenttest.New(t)
+	w := slowWriter{stdin, make(chan time.Duration, 1)}
+	r := async(func() (*Conn, error) {
+		return Connect(context.Background(), w, stdout, Options{Info: v2.Implementation{Name: "t", Version: "1"}})
+	})
+	agent.Reply(agent.Expect("initialize"), initialized)
+	c := must[*Conn](t)(r(t))
+	defer c.Close()
+	for _, slow := range []time.Duration{100 * time.Millisecond, 3 * time.Second} {
+		ctx, cancel := context.WithCancel(context.Background())
+		w.slow <- slow
+		sent := async(func() (*Turn, error) { return c.Submit(ctx, NewSubmission("s", v2.TextBlock("x"))) })
+		agent.Expect("session/prompt")
+		cancel()
+		_, err := sent(t)
+		if se := submitError(t, err, Unknown); !errors.Is(se, context.Canceled) {
+			t.Fatal(err)
+		}
+		if slow < writeGrace {
+			agent.Expect("$/cancel_request")
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := c.Submit(ctx, NewSubmission("s", v2.TextBlock("x")))
 	submitError(t, err, NotSent)
 }
 
