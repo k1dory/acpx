@@ -58,6 +58,9 @@ type replayMarker struct {
 	mu    sync.Mutex
 	loads map[string]string // request id → session id
 	asked uint64
+	open  map[string]string // permission requests not answered yet: request id → mark
+	// answered is called when the client's answer to the request with this mark goes out.
+	answered func(mark string)
 
 	lines  int           // since the last seenMethod
 	unseen chan struct{} // the seenMethods the client did not come to yet
@@ -70,7 +73,7 @@ type replayMarker struct {
 }
 
 func newReplayMarker(w io.Writer, r io.Reader) *replayMarker {
-	m := &replayMarker{w: w, r: bufio.NewReaderSize(r, 64<<10), loads: map[string]string{}, unseen: make(chan struct{}, windows), closed: make(chan struct{})}
+	m := &replayMarker{w: w, r: bufio.NewReaderSize(r, 64<<10), loads: map[string]string{}, open: map[string]string{}, answered: func(string) {}, unseen: make(chan struct{}, windows), closed: make(chan struct{})}
 	for _, p := range []any{r, w} {
 		if c, ok := p.(io.Closer); ok {
 			m.c = append(m.c, c)
@@ -105,7 +108,45 @@ func (m *replayMarker) Write(b []byte) (int, error) {
 			m.mu.Unlock()
 		}
 	}
+	m.answer(b)
 	return m.w.Write(b)
+}
+
+// answer looks for the answer to a permission request. Each gets one, also a request withdrawn
+// before the client was asked.
+func (m *replayMarker) answer(b []byte) {
+	m.mu.Lock()
+	waiting := len(m.open) > 0
+	m.mu.Unlock()
+	if !waiting {
+		return
+	}
+	var msg struct {
+		ID     json.RawMessage `json:"id"`
+		Method string          `json:"method"`
+	}
+	if json.Unmarshal(b, &msg) != nil || msg.ID == nil || msg.Method != "" {
+		return
+	}
+	m.mu.Lock()
+	mark, ok := m.open[string(msg.ID)]
+	delete(m.open, string(msg.ID))
+	m.mu.Unlock()
+	if ok {
+		m.answered(mark)
+	}
+}
+
+// waiting: the request with this mark is not answered yet.
+func (m *replayMarker) waiting(mark string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, open := range m.open {
+		if open == mark {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *replayMarker) Read(p []byte) (int, error) {
@@ -198,7 +239,8 @@ func (m *replayMarker) markAsked(line []byte) []byte {
 		meta = map[string]json.RawMessage{}
 	}
 	m.asked++
-	meta[markKey], _ = json.Marshal(strconv.FormatUint(m.asked, 10))
+	number := strconv.FormatUint(m.asked, 10)
+	meta[markKey], _ = json.Marshal(number)
 	params["_meta"], _ = json.Marshal(meta)
 	msg["params"], _ = json.Marshal(params)
 	request, err := json.Marshal(msg)
@@ -209,6 +251,9 @@ func (m *replayMarker) markAsked(line []byte) []byte {
 	if err != nil {
 		return line
 	}
+	m.mu.Lock()
+	m.open[string(msg["id"])] = number
+	m.mu.Unlock()
 	return append(append(append(mark, '\n'), request...), '\n')
 }
 
@@ -256,6 +301,8 @@ func (o *observer) asked(params json.RawMessage) error {
 	r := permissionRequest(o.conn.calls, p)
 	o.conn.mu.Lock()
 	defer o.conn.mu.Unlock()
-	o.conn.asked[permissionMark(p)] = r
+	if mark := permissionMark(p); o.conn.pipes.waiting(mark) {
+		o.conn.asked[mark] = r
+	}
 	return nil
 }

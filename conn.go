@@ -21,7 +21,8 @@ type Conn struct {
 
 	mu   sync.Mutex
 	init acp.InitializeResponse
-	// asked: permission requests as they were when they came, by their mark (replayMarker).
+	// asked: permission requests as they were when they came, by their mark, until their answer
+	// is sent (replayMarker).
 	asked map[string]Request
 }
 
@@ -34,6 +35,11 @@ func Dial(client acp.Client, agentStdin io.Writer, agentStdout io.Reader) *Conn 
 	ready := make(chan struct{})
 	pipes := newReplayMarker(agentStdin, agentStdout)
 	c.pipes = pipes
+	pipes.answered = func(mark string) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		delete(c.asked, mark)
+	}
 	c.ClientSideConnection = acp.NewClientSideConnection(&observer{Client: client, conn: c, ready: ready}, pipes, pipes)
 	close(ready)
 	go func() {
@@ -293,11 +299,6 @@ func (o *observer) SessionUpdate(ctx context.Context, n acp.SessionNotification)
 
 func (o *observer) RequestPermission(ctx context.Context, p acp.RequestPermissionRequest) (acp.RequestPermissionResponse, error) {
 	<-o.ready
-	defer func() {
-		o.conn.mu.Lock()
-		defer o.conn.mu.Unlock()
-		delete(o.conn.asked, permissionMark(p))
-	}()
 	return o.Client.RequestPermission(ctx, p)
 }
 

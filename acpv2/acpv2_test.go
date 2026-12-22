@@ -881,3 +881,22 @@ func TestResumeAgainWaits(t *testing.T) {
 	agent.Reply(agent.Expect("session/resume"), `{}`)
 	must[Resumed](t)(second(t))
 }
+
+// The agent refuses a resume and says at once that the work ended: that is not history.
+func TestIdleRightAfterRefusedResume(t *testing.T) {
+	for range 50 {
+		c, agent := connect(t, Options{})
+		r := submit(c, NewSubmission(newSession(t, c, agent), v2.TextBlock("x")))
+		agent.Reply(agent.Expect("session/prompt"), `{"messageId":"m1"}`)
+		turn := must[*Turn](t)(r(t))
+		agent.Update("s", running)
+		rr := resumeAll(c)
+		m := agent.Expect("session/resume")
+		agent.Fail(m, `{"code":-32603,"message":"no"}`)
+		agent.Update("s", idle)
+		if _, err := rr(t); err == nil {
+			t.Fatal("no error")
+		}
+		must[Result](t)(wait(turn)(t))
+	}
+}

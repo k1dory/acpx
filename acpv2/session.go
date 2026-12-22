@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 
 	acp "github.com/caelis-labs/acp-go-sdk"
 	v2 "github.com/caelis-labs/acp-go-sdk/experimental/v2"
@@ -268,20 +269,18 @@ func (c *Conn) Resume(ctx context.Context, p v2.ResumeSessionRequest) (Resumed, 
 		err error
 	}
 	answered := make(chan answer, 1)
+	var once sync.Once
 	over := func(ok bool) {
-		done(ok)
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		s.endReplay(history)
+		once.Do(func() {
+			done(ok)
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			s.endReplay(history)
+		})
 	}
 	go func() {
-		r, err := c.view.ResumeSessionWithResponseHook(context.WithoutCancel(ctx), p, func(context.Context, v2.ResumeSessionResponse) error {
-			over(true) // in its place among the updates
-			return nil
-		})
-		if err != nil {
-			over(false)
-		}
+		r, err := c.resume(context.WithoutCancel(ctx), p, over)
+		over(err == nil) // no answer came
 		answered <- answer{r, err}
 	}()
 	var a answer
@@ -293,6 +292,24 @@ func (c *Conn) Resume(ctx context.Context, p v2.ResumeSessionRequest) (Resumed, 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return Resumed{ResumeSessionResponse: a.r, Replayed: history != nil && (history.complete || a.err == nil)}, a.err
+}
+
+// resume sends the request and calls over with the answer in its place among the updates, a refusal
+// too: what the agent sends after it is current, and may be what ends a turn.
+func (c *Conn) resume(ctx context.Context, p v2.ResumeSessionRequest, over func(ok bool)) (r v2.ResumeSessionResponse, err error) {
+	req, err := acp.PrepareRequest[v2.ResumeSessionResponse](c.raw, v2.AgentMethodSessionResume, p)
+	if err != nil {
+		return r, err
+	}
+	defer req.Abandon()
+	_ = req.ObserveResponse(func(_ context.Context, a acp.RPCResponse) error {
+		over(a.Error == nil)
+		return nil
+	})
+	if err := req.Dispatch(ctx, acp.DispatchOptions{}); err != nil {
+		return r, err
+	}
+	return req.Wait(ctx)
 }
 
 // ReplayAll is ResumeSessionRequest.ReplayFrom for the whole history.
