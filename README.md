@@ -103,7 +103,7 @@ agents.Fetch(ctx, http.DefaultClient, agents.RegistryURL) // the registry as it 
 version of the registry in use, and never downloads binaries.
 
 Checked with the agents themselves on 2026-12-22: claude-agent-acp 0.109.0 (v2: a prompt, a
-retry after a restart, a declined edit, a subagent), codex-acp 2.5.0 (v2 and v1: connecting, and
+retry after a restart, a declined edit, a subagent; v1: a declined edit, a subagent), codex-acp 2.5.0 (v2 and v1: connecting, and
 a turn that ends with an error), OpenCode 2.6.0 (v1: connecting). The commands of the others come
 from the registry and their documentation and were not run.
 
