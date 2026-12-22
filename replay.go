@@ -72,6 +72,17 @@ type replayMarker struct {
 	midLine bool   // the last chunk returned ended inside a line
 }
 
+// idKey is a request id to compare by: "<" and "\u003c" are one string, and the answer may spell it
+// another way than the request did. A number stays as it is written.
+func idKey(id json.RawMessage) string {
+	var s string
+	if json.Unmarshal(id, &s) != nil {
+		return string(id)
+	}
+	b, _ := json.Marshal(s)
+	return string(b)
+}
+
 func newReplayMarker(w io.Writer, r io.Reader) *replayMarker {
 	m := &replayMarker{w: w, r: bufio.NewReaderSize(r, 64<<10), loads: map[string]string{}, open: map[string]string{}, answered: func(string) {}, unseen: make(chan struct{}, windows), closed: make(chan struct{})}
 	for _, p := range []any{r, w} {
@@ -104,7 +115,7 @@ func (m *replayMarker) Write(b []byte) (int, error) {
 		}
 		if json.Unmarshal(b, &msg) == nil && msg.Method == "session/load" && msg.ID != nil {
 			m.mu.Lock()
-			m.loads[string(msg.ID)] = msg.Params.SessionID
+			m.loads[idKey(msg.ID)] = msg.Params.SessionID
 			m.mu.Unlock()
 		}
 	}
@@ -129,8 +140,8 @@ func (m *replayMarker) answer(b []byte) {
 		return
 	}
 	m.mu.Lock()
-	mark, ok := m.open[string(msg.ID)]
-	delete(m.open, string(msg.ID))
+	mark, ok := m.open[idKey(msg.ID)]
+	delete(m.open, idKey(msg.ID))
 	m.mu.Unlock()
 	if ok {
 		m.answered(mark)
@@ -252,7 +263,7 @@ func (m *replayMarker) markAsked(line []byte) []byte {
 		return line
 	}
 	m.mu.Lock()
-	m.open[string(msg["id"])] = number
+	m.open[idKey(msg["id"])] = number
 	m.mu.Unlock()
 	return append(append(append(mark, '\n'), request...), '\n')
 }
@@ -267,8 +278,8 @@ func (m *replayMarker) marker(line []byte) []byte {
 		return nil
 	}
 	m.mu.Lock()
-	session, ok := m.loads[string(msg.ID)]
-	delete(m.loads, string(msg.ID))
+	session, ok := m.loads[idKey(msg.ID)]
+	delete(m.loads, idKey(msg.ID))
 	m.mu.Unlock()
 	if !ok {
 		return nil

@@ -506,6 +506,28 @@ func TestCloseStuckClient(t *testing.T) {
 }
 
 // A permission withdrawn while the client is behind is never asked, and nothing of it is kept.
+// The id comes back spelled another way than the agent wrote it.
+func TestAnsweredPermissionIsForgotten(t *testing.T) {
+	client := newClient()
+	client.ask = func(acp.RequestPermissionRequest) acp.RequestPermissionResponse {
+		return acp.RequestPermissionResponse{Outcome: acp.NewRequestPermissionOutcomeCancelled()}
+	}
+	conn, agent := dial(t, client, `{"protocolVersion":1}`)
+	for _, id := range []string{`"p"`, `"p<&>"`, `"\u0070\/"`, `9007199254740993`} {
+		agent.Send(`{"jsonrpc":"2.0","id":` + id + `,"method":"session/request_permission","params":{"sessionId":"s","toolCall":{"toolCallId":"c"},"options":[]}}`)
+		agent.Expect("")
+		conn.mu.Lock()
+		asked := len(conn.asked)
+		conn.mu.Unlock()
+		conn.pipes.mu.Lock()
+		open := len(conn.pipes.open)
+		conn.pipes.mu.Unlock()
+		if asked != 0 || open != 0 {
+			t.Errorf("%s: kept %d snapshots, %d requests", id, asked, open)
+		}
+	}
+}
+
 func TestWithdrawnPermissionIsForgotten(t *testing.T) {
 	client := newClient()
 	client.updates = make(chan acp.SessionNotification)
