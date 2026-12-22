@@ -105,11 +105,12 @@ func Connect(ctx context.Context, agentStdin io.Writer, agentStdout io.Reader, o
 	c.order.calls, c.order.moved = c.calls, make(chan struct{})
 	limits := opts.Limits
 	limits.RejectBatch = true
-	raw, err := acp.NewUnstartedConnection(c.handle, agentStdin, agentStdout, limits)
+	out := newThrottle(agentStdout, &c.order, limits)
+	raw, err := acp.NewUnstartedConnection(c.handle, agentStdin, out, limits)
 	if err != nil {
 		return nil, err
 	}
-	c.raw = raw
+	c.raw, out.done = raw, raw.Done()
 	c.view = v2.NewClientSideConnectionView(raw, client{c})
 	raw.SetInboundAdmission(c.order.admit)
 	raw.Start()
@@ -184,13 +185,16 @@ type barrier struct {
 	mu       sync.Mutex
 	received uint64
 	handled  uint64
-	unread   []*place      // permission requests, in the order of the wire
-	moved    chan struct{} // closed, and made anew, when handled grows
+	// The same in bytes of parameters.
+	receivedBytes, handledBytes uint64
+	unread                      []*place      // permission requests, in the order of the wire
+	moved                       chan struct{} // closed, and made anew, when handled grows
 }
 
 // place is where a message came: after `after` notifications (itself one of them, for one).
 type place struct {
 	after  uint64
+	bytes  uint64
 	params json.RawMessage // a permission request's, until it is read
 	asked  acpx.Request
 	err    error
@@ -204,8 +208,9 @@ func (b *barrier) admit(ctx context.Context, method string, params json.RawMessa
 	defer b.mu.Unlock()
 	if kind == acp.InboundNotification {
 		b.received++
+		b.receivedBytes += uint64(len(params))
 	}
-	p := &place{after: b.received}
+	p := &place{after: b.received, bytes: b.receivedBytes}
 	if kind != acp.InboundNotification && method == v2.ClientMethodSessionRequestPermission {
 		p.params = bytes.Clone(params)
 		b.unread = append(b.unread, p)
@@ -233,7 +238,7 @@ func (b *barrier) begin(p *place) {
 func (b *barrier) done(p *place) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.handled = max(b.handled, p.after)
+	b.handled, b.handledBytes = max(b.handled, p.after), max(b.handledBytes, p.bytes)
 	close(b.moved)
 	b.moved = make(chan struct{})
 }
@@ -282,8 +287,16 @@ type client struct{ c *Conn }
 
 func (h client) SessionUpdate(ctx context.Context, n v2.UpdateSessionNotification) error {
 	c, id := h.c, string(n.SessionId)
-	_, child, treeErr := c.subagents.Apply(id, n.Update)
-	_, _, callErr := c.calls.Apply(id, n.Update)
+	var child bool
+	var treeErr, callErr error
+	switch u := n.Update; {
+	case u.AgentMessageChunk != nil, u.AgentThoughtChunk != nil, u.UserMessageChunk != nil, u.TerminalOutputChunk != nil:
+		// Most of what an agent sends, and nothing to the trackers.
+	case u.ToolCallUpdate != nil, u.ToolCallContentChunk != nil:
+		_, _, callErr = c.calls.Apply(id, u)
+	default:
+		_, child, treeErr = c.subagents.Apply(id, u)
+	}
 	stateErr := c.track(id, n.Update)
 	if child {
 		c.mu.Lock()

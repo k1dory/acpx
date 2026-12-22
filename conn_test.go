@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -409,3 +411,48 @@ func TestAbandonedLoad(t *testing.T) {
 		t.Fatal("current taken for history")
 	}
 }
+
+// A client far behind the agent holds it back; the connection does not end, nothing is lost or
+// reordered, and an agent that names acpx's own notification changes nothing.
+func TestSlowClient(t *testing.T) {
+	client := newClient()
+	conn, agent := dial(t, client, `{"protocolVersion":1}`)
+	const n = 3000
+	var sent atomic.Int64
+	go func() {
+		agent.Send(`{"jsonrpc":"2.0","method":"_acpx/seen"}`)
+		for i := range n {
+			agent.Update("s", fmt.Sprintf(`{"sessionUpdate":"tool_call","toolCallId":"c%d","title":"t"}`, i))
+			sent.Add(1)
+		}
+	}()
+	time.Sleep(300 * time.Millisecond) // nobody takes the updates
+	if got := sent.Load(); got >= 1024 {
+		t.Errorf("%d updates read ahead", got)
+	}
+	for i := range n {
+		if u := client.next(t); u.ToolCall == nil || string(u.ToolCall.ToolCallId) != fmt.Sprintf("c%d", i) {
+			t.Fatalf("update %d: %+v", i, u)
+		}
+	}
+	select {
+	case <-conn.Done():
+		t.Fatal("the connection ended")
+	default:
+	}
+}
+
+// What a message chunk costs the client.
+func BenchmarkMessageChunk(b *testing.B) {
+	o := &observer{Client: discard{}, conn: &Conn{subagents: NewSubagents(), calls: NewToolCalls(1)}, ready: closedChan()}
+	n := acp.SessionNotification{SessionId: "s", Update: acp.UpdateAgentMessageText("some words")}
+	for b.Loop() {
+		_ = o.SessionUpdate(context.Background(), n)
+	}
+}
+
+type discard struct{ acp.Client }
+
+func (discard) SessionUpdate(context.Context, acp.SessionNotification) error { return nil }
+
+func closedChan() chan struct{} { c := make(chan struct{}); close(c); return c }

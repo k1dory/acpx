@@ -19,6 +19,17 @@ const replayedMethod = "_acpx/replayed"
 // askedMethod is one more, right before a session/request_permission, with its parameters.
 const askedMethod = "_acpx/asked"
 
+// seenMethod is one more, after every windowLines messages: the client got this far (Dial).
+const seenMethod = "_acpx/seen"
+
+// The SDK keeps up to 1024 notifications the client has not handled yet and closes the connection
+// at one more. The agent's output is read no further ahead than windows*windowLines messages: past
+// that the agent waits for the client, as it would for any reader of its stdout.
+const (
+	windowLines = 128
+	windows     = 4
+)
+
 // markKey is the _meta key under which a permission request carries its mark.
 const markKey = "github.com/k1dory/acpx/mark"
 
@@ -35,6 +46,8 @@ const maxLine = 10 << 20
 //   - A session/request_permission: it shows the tool call as it is at that point. Updates sent
 //     after it may be handled before the request is.
 //
+// It also holds the agent back when the client falls behind (seenMethod).
+//
 // It sits on both of the agent's pipes. Requests to the agent pass as they are, and of its output
 // only a permission request is changed: it gets a mark in _meta.
 type replayMarker struct {
@@ -45,12 +58,15 @@ type replayMarker struct {
 	loads map[string]string // request id → session id
 	asked uint64
 
+	lines  int           // since the last seenMethod
+	unseen chan struct{} // the seenMethods the client did not come to yet
+
 	out     []byte // read, not yet returned
 	midLine bool   // the last chunk returned ended inside a line
 }
 
 func newReplayMarker(w io.Writer, r io.Reader) *replayMarker {
-	return &replayMarker{w: w, r: bufio.NewReaderSize(r, 64<<10), loads: map[string]string{}}
+	return &replayMarker{w: w, r: bufio.NewReaderSize(r, 64<<10), loads: map[string]string{}, unseen: make(chan struct{}, windows)}
 }
 
 // Write passes a message to the agent; the SDK writes one whole message per call.
@@ -100,13 +116,32 @@ func (m *replayMarker) fill() error {
 		whole := !m.midLine && !more
 		m.midLine = more
 		if whole {
-			line = m.mark(line)
+			line = append(m.window(), m.mark(line)...)
 		}
 		m.out = line
 		if more {
 			return nil
 		}
 		return err
+	}
+}
+
+// window is the seenMethod notification when it is due before the next line. It waits while the
+// client has as many of them before it as it may.
+func (m *replayMarker) window() []byte {
+	if m.lines++; m.lines <= windowLines {
+		return nil
+	}
+	m.lines = 1
+	m.unseen <- struct{}{}
+	return []byte(`{"jsonrpc":"2.0","method":"` + seenMethod + `"}` + "\n")
+}
+
+// seen: the client came to a seenMethod. One the agent made up itself counts for nothing.
+func (m *replayMarker) seen() {
+	select {
+	case <-m.unseen:
+	default:
 	}
 }
 

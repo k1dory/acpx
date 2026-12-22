@@ -17,6 +17,7 @@ type Conn struct {
 	*acp.ClientSideConnection
 	subagents *Subagents
 	calls     *ToolCalls
+	pipes     *replayMarker
 
 	mu   sync.Mutex
 	init acp.InitializeResponse
@@ -26,11 +27,13 @@ type Conn struct {
 
 // Dial connects client to an agent over its stdin and stdout. The client's methods are called
 // after Conn took the update into account: in SessionUpdate and RequestPermission, Subagents and
-// ToolCalls are already current.
+// ToolCalls are already current. SessionUpdate is called for one update at a time; while it is
+// behind, the agent's output is not read, so it must not wait for a request to the agent.
 func Dial(client acp.Client, agentStdin io.Writer, agentStdout io.Reader) *Conn {
 	c := &Conn{subagents: NewSubagents(), calls: NewToolCalls(1), asked: map[string]Request{}}
 	ready := make(chan struct{})
 	pipes := newReplayMarker(agentStdin, agentStdout)
+	c.pipes = pipes
 	c.ClientSideConnection = acp.NewClientSideConnection(&observer{Client: client, conn: c, ready: ready}, pipes, pipes)
 	close(ready)
 	go func() {
@@ -255,8 +258,15 @@ type observer struct {
 func (o *observer) SessionUpdate(ctx context.Context, n acp.SessionNotification) error {
 	<-o.ready
 	// An update the trackers refuse (a broken tree) is still the client's to see.
-	_, _, treeErr := o.conn.subagents.Apply(string(n.SessionId), n.Update)
-	_, _, callErr := o.conn.calls.Apply(string(n.SessionId), n.Update)
+	var treeErr, callErr error
+	switch u := n.Update; {
+	case u.AgentMessageChunk != nil, u.AgentThoughtChunk != nil, u.UserMessageChunk != nil:
+		// Most of what an agent sends, and nothing to the trackers.
+	case u.ToolCall != nil, u.ToolCallUpdate != nil:
+		_, _, callErr = o.conn.calls.Apply(string(n.SessionId), u)
+	default:
+		_, _, treeErr = o.conn.subagents.Apply(string(n.SessionId), u)
+	}
 	if err := o.Client.SessionUpdate(ctx, n); err != nil {
 		return err
 	}
@@ -283,6 +293,10 @@ func (o *observer) HandleExtensionMethod(ctx context.Context, method string, par
 	case replayedMethod:
 		<-o.ready
 		o.replayed(ctx, params)
+		return nil, nil
+	case seenMethod:
+		<-o.ready
+		o.conn.pipes.seen()
 		return nil, nil
 	case askedMethod:
 		<-o.ready

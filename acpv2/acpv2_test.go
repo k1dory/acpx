@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	acp "github.com/caelis-labs/acp-go-sdk"
 	v2 "github.com/caelis-labs/acp-go-sdk/experimental/v2"
 
 	"github.com/k1dory/acpx"
@@ -805,5 +806,47 @@ func TestRetryDuringReplay(t *testing.T) {
 	agent.Reply(p, `{"messageId":"m1"}`)
 	if res := must[Result](t)(wait(must[*Turn](t)(r(t)))(t)); !res.Earlier {
 		t.Fatalf("%+v", res)
+	}
+}
+
+// A client far behind the agent holds it back, by the number of updates and by their size; the
+// connection does not end and every update comes.
+func TestSlowClient(t *testing.T) {
+	for name, tc := range map[string]struct{ n, size int }{"many": {3000, 10}, "large": {60, 8 << 10}} {
+		t.Run(name, func(t *testing.T) {
+			gate, got, all := make(chan struct{}), 0, make(chan struct{})
+			c, agent := connect(t, Options{Limits: acp.ConnectionOptions{MaxNotificationBytes: 128 << 10}, Handler: Handler{Update: func(context.Context, v2.UpdateSessionNotification) {
+				<-gate
+				if got++; got == tc.n {
+					close(all)
+				}
+			}}})
+			go func() {
+				text := strings.Repeat("x", tc.size)
+				for range tc.n {
+					agent.Update("s", `{"sessionUpdate":"agent_message_chunk","messageId":"m","content":{"type":"text","text":"`+text+`"}}`)
+				}
+			}()
+			time.Sleep(300 * time.Millisecond)
+			close(gate)
+			select {
+			case <-all:
+			case <-c.Done():
+				t.Fatalf("the connection ended: %v", c.Err())
+			case <-time.After(20 * time.Second):
+				t.Fatal("the updates stopped")
+			}
+		})
+	}
+}
+
+// Closing a connection ends the wait for a client that is behind.
+func TestCloseWhileBehind(t *testing.T) {
+	th := newThrottle(strings.NewReader("x"), &barrier{received: 600, moved: make(chan struct{})}, acp.ConnectionOptions{})
+	done := make(chan struct{})
+	th.done = done
+	close(done)
+	if _, err := th.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatal(err)
 	}
 }
