@@ -22,11 +22,25 @@ type session struct {
 	ends     []end             // where work ended; kept while a prompt waits
 	idleAt   uint64            // where the last idle state came
 	replay   *replay           // the history being replayed
+	past     map[string]bool   // messages first seen in a history
+	wasBusy  bool              // see replay.busy
 }
 
 // replay is a resume with history. What comes in it says which messages the session has, and
-// nothing of what it is doing now.
-type replay struct{ complete bool }
+// nothing certain of what it is doing now.
+type replay struct {
+	complete bool
+	// busy: a state of work came. It may be of the past, or have been on its way when the resume
+	// was sent; the first idle after the replay then ends that work.
+	busy bool
+}
+
+func (s *session) endReplay(r *replay) {
+	if r != nil && s.replay == r {
+		s.replay = nil
+		s.wasBusy = r.busy
+	}
+}
 
 type end struct {
 	pos   uint64
@@ -36,7 +50,7 @@ type end struct {
 func (c *Conn) sessionLocked(id string) *session {
 	s := c.sessions[id]
 	if s == nil {
-		s = &session{inserted: map[string]uint64{}}
+		s = &session{inserted: map[string]uint64{}, past: map[string]bool{}}
 		c.sessions[id] = s
 	}
 	return s
@@ -69,6 +83,7 @@ func (c *Conn) track(id string, u v2.SessionUpdate) error {
 	case message != "":
 		if _, seen := s.inserted[message]; !seen {
 			s.inserted[message] = s.pos
+			s.past[message] = s.replay != nil
 		}
 		if s.replay != nil {
 			return nil
@@ -81,12 +96,14 @@ func (c *Conn) track(id string, u v2.SessionUpdate) error {
 	case u.ReplayComplete != nil:
 		if s.replay != nil {
 			s.replay.complete = true
-			s.replay = nil
+			s.endReplay(s.replay)
 		}
-	case s.replay != nil: // a state of the past
+	case s.replay != nil:
+		s.replay.busy = s.replay.busy || state.Activity != acpx.StateIdle
 	default:
 		was := s.state.Activity
-		s.state = state
+		busy := was != "" && was != acpx.StateIdle || s.wasBusy
+		s.state, s.wasBusy = state, false
 		if state.Activity == acpx.StateIdle {
 			s.idleAt = s.pos
 		} else {
@@ -97,7 +114,7 @@ func (c *Conn) track(id string, u v2.SessionUpdate) error {
 			}
 		}
 		// Only the change from work to idle ends it: a first or a repeated idle is a snapshot.
-		if state.Activity == acpx.StateIdle && was != "" && was != acpx.StateIdle && len(s.turns) > 0 {
+		if state.Activity == acpx.StateIdle && busy && len(s.turns) > 0 {
 			s.ends = append(s.ends, end{s.pos, state})
 		}
 		for _, t := range slices.Clone(s.turns) {
@@ -125,7 +142,8 @@ func (s *session) settle(t *Turn) {
 			return
 		}
 	}
-	if t.insertedAt <= t.sentAt && s.state.Activity == acpx.StateIdle && s.idleAt > t.insertedAt {
+	before := t.insertedAt <= t.sentAt || t.retry && s.past[t.messageID]
+	if before && s.state.Activity == acpx.StateIdle && s.idleAt > t.insertedAt {
 		s.finish(t, Result{State: s.state, Earlier: true}, nil)
 	}
 }
@@ -212,11 +230,14 @@ type Resumed struct {
 }
 
 // Resume continues a session on this connection. With ReplayFrom set the agent replays its
-// history first. It is safe to repeat.
+// history first. It is safe to repeat. The end of ctx ends the wait, not the resume.
 func (c *Conn) Resume(ctx context.Context, p v2.ResumeSessionRequest) (Resumed, error) {
 	id := string(p.SessionId)
 	if err := c.subagents.Permit(v2.AgentMethodSessionResume, id); err != nil {
 		return Resumed{}, err
+	}
+	if ctx.Err() != nil {
+		return Resumed{}, context.Cause(ctx)
 	}
 	done := c.subagents.Reopen(id, p.ReplayFrom != nil)
 	if p.ReplayFrom != nil && p.ReplayFrom.Start != nil { // the whole history tells them again
@@ -236,27 +257,38 @@ func (c *Conn) Resume(ctx context.Context, p v2.ResumeSessionRequest) (Resumed, 
 		s.state, s.idleAt = acpx.State{}, 0 // the agent sends the current one
 	}
 	c.mu.Unlock()
-	r, err := c.view.ResumeSessionWithResponseHook(ctx, p, func(context.Context, v2.ResumeSessionResponse) error {
-		// In its place among the updates.
-		done(true)
+	// The request goes on when ctx ends: only the agent's answer, whichever it is, tells that no
+	// more history comes.
+	type answer struct {
+		r   v2.ResumeSessionResponse
+		err error
+	}
+	answered := make(chan answer, 1)
+	over := func(ok bool) {
+		done(ok)
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		if s.replay == history {
-			s.replay = nil
+		s.endReplay(history)
+	}
+	go func() {
+		r, err := c.view.ResumeSessionWithResponseHook(context.WithoutCancel(ctx), p, func(context.Context, v2.ResumeSessionResponse) error {
+			over(true) // in its place among the updates
+			return nil
+		})
+		if err != nil {
+			over(false)
 		}
-		return nil
-	})
+		answered <- answer{r, err}
+	}()
+	var a answer
+	select {
+	case a = <-answered:
+	case <-ctx.Done():
+		a.err = context.Cause(ctx)
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	// When the client stopped waiting, the rest of the history is still to come: it ends with
-	// replay_complete.
-	if err != nil && (ctx.Err() == nil || history == nil) {
-		done(false)
-		if s.replay == history {
-			s.replay = nil
-		}
-	}
-	return Resumed{ResumeSessionResponse: r, Replayed: history != nil && (history.complete || err == nil)}, err
+	return Resumed{ResumeSessionResponse: a.r, Replayed: history != nil && (history.complete || a.err == nil)}, a.err
 }
 
 // ReplayAll is ResumeSessionRequest.ReplayFrom for the whole history.

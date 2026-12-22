@@ -215,8 +215,7 @@ func (s *Subagents) currentLocked(sessionID string) bool {
 // known of its children's state and capabilities no longer holds. replay: the agent replays the
 // history (session/load, or session/resume with replayFrom); until the replay ends the updates
 // do not say what is current. done is to be called with the
-// agent's answer; when the client stops waiting for it during a replay, done is not to be called:
-// the rest of the history is still to come.
+// agent's answer, also when the client no longer waits for it: until then history may come.
 func (s *Subagents) Reopen(sessionID string, replay bool) (done func(ok bool)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

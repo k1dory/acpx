@@ -746,3 +746,64 @@ func TestPartialReplayKeepsCalls(t *testing.T) {
 		t.Fatalf("call: %+v", call)
 	}
 }
+
+// A resume given up, before or after it was sent, does not keep a turn from ending once the agent
+// answered, even with a refusal.
+func TestAbandonedResumeEndsTheTurn(t *testing.T) {
+	c, agent := connect(t, Options{})
+	r := submit(c, NewSubmission(newSession(t, c, agent), v2.TextBlock("x")))
+	agent.Reply(agent.Expect("session/prompt"), `{"messageId":"m1"}`)
+	turn := must[*Turn](t)(r(t))
+	agent.Update("s", running)
+	ctx, cancel := context.WithCancel(context.Background())
+	give := func() func(*testing.T) (Resumed, error) {
+		return async(func() (Resumed, error) {
+			return c.Resume(ctx, v2.ResumeSessionRequest{SessionId: "s", Cwd: "/w", ReplayFrom: ReplayAll()})
+		})
+	}
+	rr := give()
+	m := agent.Expect("session/resume")
+	cancel()
+	for _, r := range []func(*testing.T) (Resumed, error){rr, give()} {
+		if _, err := r(t); !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	}
+	agent.Update("s", running)
+	agent.Update("s", idle) // history
+	pending(t, turn)
+	agent.Fail(m, `{"code":-32603,"message":"no"}`)
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		c.mu.Lock()
+		over := c.sessions["s"].replay == nil
+		c.mu.Unlock()
+		if over {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the replay does not end")
+		}
+	}
+	agent.Update("s", idle)
+	must[Result](t)(wait(turn)(t))
+}
+
+// Sent again while the history still comes, a prompt found in it is one from before.
+func TestRetryDuringReplay(t *testing.T) {
+	c, agent := connect(t, Options{})
+	rr := resumeAll(c)
+	m := agent.Expect("session/resume")
+	s := NewSubmission("s", v2.TextBlock("x"))
+	s.Attempts = 1
+	r := submit(c, s)
+	p := agent.Expect("session/prompt")
+	agent.Update("s", userMessage("m1"))
+	agent.Update("s", `{"sessionUpdate":"replay_complete"}`)
+	agent.Update("s", idle)
+	agent.Reply(m, `{}`)
+	must[Resumed](t)(rr(t))
+	agent.Reply(p, `{"messageId":"m1"}`)
+	if res := must[Result](t)(wait(must[*Turn](t)(r(t)))(t)); !res.Earlier {
+		t.Fatalf("%+v", res)
+	}
+}

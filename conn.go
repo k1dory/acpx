@@ -127,21 +127,37 @@ func (c *Conn) Cancel(ctx context.Context, p acp.CancelNotification) error {
 	return c.ClientSideConnection.Cancel(ctx, p)
 }
 
-// LoadSession continues a session and replays its history.
+// LoadSession continues a session and replays its history. The end of ctx ends the wait, not the
+// load.
 func (c *Conn) LoadSession(ctx context.Context, p acp.LoadSessionRequest) (r acp.LoadSessionResponse, err error) {
 	if err := c.subagents.Permit(acp.AgentMethodSessionLoad, string(p.SessionId)); err != nil {
 		return r, err
+	}
+	if ctx.Err() != nil {
+		return r, context.Cause(ctx)
 	}
 	done := c.subagents.Reopen(string(p.SessionId), true)
 	c.calls.Forget(string(p.SessionId)) // the replay tells them again
 	for _, child := range c.subagents.Descendants(string(p.SessionId)) {
 		c.calls.Forget(child.SessionID)
 	}
-	r, err = c.ClientSideConnection.LoadSession(ctx, p)
-	if err == nil || ctx.Err() == nil { // else the replay goes on until the agent answers
-		done(err == nil)
+	// The request goes on when ctx ends: only the agent's answer tells that no more history comes.
+	type answer struct {
+		r   acp.LoadSessionResponse
+		err error
 	}
-	return r, err
+	answered := make(chan answer, 1)
+	go func() {
+		r, err := c.ClientSideConnection.LoadSession(context.WithoutCancel(ctx), p)
+		done(err == nil)
+		answered <- answer{r, err}
+	}()
+	select {
+	case a := <-answered:
+		return a.r, a.err
+	case <-ctx.Done():
+		return r, context.Cause(ctx)
+	}
 }
 
 // ResumeSession continues a session without its history.

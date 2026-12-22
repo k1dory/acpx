@@ -85,6 +85,7 @@ type Turn struct {
 	sessionID  string
 	messageID  string
 	insertedAt uint64
+	retry      bool
 	sentAt     uint64 // where the session was when it was sent
 	// undecided is closed when a prompt sent again showed no sign of being taken only this time;
 	// nil when that is no question.
@@ -187,7 +188,7 @@ func (c *Conn) Submit(ctx context.Context, s Submission) (*Turn, error) {
 		}
 	}
 
-	t := &Turn{c: c, sessionID: id, done: make(chan struct{})}
+	t := &Turn{c: c, sessionID: id, retry: retry, done: make(chan struct{})}
 	c.mu.Lock()
 	ses := c.sessionLocked(id)
 	ses.turns = append(ses.turns, t)
@@ -203,7 +204,7 @@ func (c *Conn) Submit(ctx context.Context, s Submission) (*Turn, error) {
 	// comes after it waits.
 	_ = req.ObserveResponse(func(_ context.Context, r acp.RPCResponse) error {
 		if m := messageID(r); m != "" {
-			c.taken(ses, t, m, retry)
+			c.taken(ses, t, m)
 		}
 		return nil
 	})
@@ -257,7 +258,7 @@ func (c *Conn) outboxRemove(s Submission) {
 }
 
 // taken notes which message a prompt became and ends its turn when its work is over already.
-func (c *Conn) taken(s *session, t *Turn, message string, retry bool) {
+func (c *Conn) taken(s *session, t *Turn, message string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	t.messageID = message
@@ -268,7 +269,7 @@ func (c *Conn) taken(s *session, t *Turn, message string, retry bool) {
 	}
 	t.insertedAt = at
 	s.settle(t)
-	if retry && !seen && s.state.Activity == acpx.StateIdle {
+	if t.retry && !seen && s.state.Activity == acpx.StateIdle {
 		t.undecided = make(chan struct{})
 		t.timer = time.AfterFunc(c.opts.RetrySettle, func() {
 			c.mu.Lock()
