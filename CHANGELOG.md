@@ -20,7 +20,8 @@ Moving from v0.4:
 Changed behaviour:
 
 - An agent that sends updates faster than the client handles them waits for the client. The SDKs
-  close the connection at 1024 updates not handled yet.
+  close the connection at 1024 updates not handled yet. `Conn.Close` ends a connection whose
+  client does not return from an update.
 - A permission declined with `ActionDecline` picks the agent's `reject_once` option. It used to
   answer `cancelled`, which an agent may take for the end of the turn.
 - `CheckContent` also checks a form's limits: length, pattern, format, range, number of choices.

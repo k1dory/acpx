@@ -47,7 +47,8 @@ const (
 type Handler struct {
 	// Update is called for each session update, one at a time, in order, after the connection
 	// took it into account. It must not wait for a request to the agent: the answer may be behind
-	// further updates.
+	// further updates, and while Update is far behind the agent's output is not read. Nor is its
+	// end seen then: Close the connection when the agent's process is gone.
 	Update func(ctx context.Context, n v2.UpdateSessionNotification)
 	// Ask puts a permission or a question to a person and returns the reply; ctx ends when the
 	// agent withdraws it. An error, or no Ask, answers that nobody chose. It runs beside Update,
@@ -105,7 +106,7 @@ func Connect(ctx context.Context, agentStdin io.Writer, agentStdout io.Reader, o
 	c.order.calls, c.order.moved = c.calls, make(chan struct{})
 	limits := opts.Limits
 	limits.RejectBatch = true
-	out := newThrottle(agentStdout, &c.order, limits)
+	out := newThrottle(agentStdout, &c.order, &limits)
 	raw, err := acp.NewUnstartedConnection(c.handle, agentStdin, out, limits)
 	if err != nil {
 		return nil, err
@@ -185,8 +186,8 @@ type barrier struct {
 	mu       sync.Mutex
 	received uint64
 	handled  uint64
-	// The same in bytes of parameters.
-	receivedBytes, handledBytes uint64
+	// The same in bytes, as the SDK counts them.
+	receivedBytes, handledBytes int
 	unread                      []*place      // permission requests, in the order of the wire
 	moved                       chan struct{} // closed, and made anew, when handled grows
 }
@@ -194,7 +195,7 @@ type barrier struct {
 // place is where a message came: after `after` notifications (itself one of them, for one).
 type place struct {
 	after  uint64
-	bytes  uint64
+	bytes  int
 	params json.RawMessage // a permission request's, until it is read
 	asked  acpx.Request
 	err    error
@@ -208,7 +209,7 @@ func (b *barrier) admit(ctx context.Context, method string, params json.RawMessa
 	defer b.mu.Unlock()
 	if kind == acp.InboundNotification {
 		b.received++
-		b.receivedBytes += uint64(len(params))
+		b.receivedBytes += len(method) + len(params)
 	}
 	p := &place{after: b.received, bytes: b.receivedBytes}
 	if kind != acp.InboundNotification && method == v2.ClientMethodSessionRequestPermission {

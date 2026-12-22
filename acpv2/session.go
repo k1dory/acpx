@@ -230,7 +230,8 @@ type Resumed struct {
 }
 
 // Resume continues a session on this connection. With ReplayFrom set the agent replays its
-// history first. It is safe to repeat. The end of ctx ends the wait, not the resume.
+// history first. It is safe to repeat. The end of ctx ends the wait, not the resume;
+// another resume of the session waits for that one's answer first.
 func (c *Conn) Resume(ctx context.Context, p v2.ResumeSessionRequest) (Resumed, error) {
 	id := string(p.SessionId)
 	if err := c.subagents.Permit(v2.AgentMethodSessionResume, id); err != nil {
@@ -239,7 +240,10 @@ func (c *Conn) Resume(ctx context.Context, p v2.ResumeSessionRequest) (Resumed, 
 	if ctx.Err() != nil {
 		return Resumed{}, context.Cause(ctx)
 	}
-	done := c.subagents.Reopen(id, p.ReplayFrom != nil)
+	done, err := c.subagents.Reopen(ctx, id, p.ReplayFrom != nil)
+	if err != nil {
+		return Resumed{}, err
+	}
 	if p.ReplayFrom != nil && p.ReplayFrom.Start != nil { // the whole history tells them again
 		c.calls.Forget(id)
 		for _, child := range c.subagents.Descendants(id) {

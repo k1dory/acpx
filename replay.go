@@ -53,6 +53,7 @@ const maxLine = 10 << 20
 type replayMarker struct {
 	w io.Writer
 	r *bufio.Reader
+	c []io.Closer // the two pipes, those that are
 
 	mu    sync.Mutex
 	loads map[string]string // request id → session id
@@ -61,12 +62,31 @@ type replayMarker struct {
 	lines  int           // since the last seenMethod
 	unseen chan struct{} // the seenMethods the client did not come to yet
 
+	closeOnce sync.Once
+	closed    chan struct{}
+
 	out     []byte // read, not yet returned
 	midLine bool   // the last chunk returned ended inside a line
 }
 
 func newReplayMarker(w io.Writer, r io.Reader) *replayMarker {
-	return &replayMarker{w: w, r: bufio.NewReaderSize(r, 64<<10), loads: map[string]string{}, unseen: make(chan struct{}, windows)}
+	m := &replayMarker{w: w, r: bufio.NewReaderSize(r, 64<<10), loads: map[string]string{}, unseen: make(chan struct{}, windows), closed: make(chan struct{})}
+	for _, p := range []any{r, w} {
+		if c, ok := p.(io.Closer); ok {
+			m.c = append(m.c, c)
+		}
+	}
+	return m
+}
+
+// close ends the agent's output for the SDK, wherever its reader is.
+func (m *replayMarker) close() {
+	m.closeOnce.Do(func() {
+		close(m.closed)
+		for _, c := range m.c {
+			_ = c.Close()
+		}
+	})
 }
 
 // Write passes a message to the agent; the SDK writes one whole message per call.
@@ -91,6 +111,11 @@ func (m *replayMarker) Write(b []byte) (int, error) {
 func (m *replayMarker) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
+	}
+	select {
+	case <-m.closed:
+		return 0, io.EOF
+	default:
 	}
 	if len(m.out) == 0 {
 		if err := m.fill(); err != nil && len(m.out) == 0 {
@@ -133,7 +158,10 @@ func (m *replayMarker) window() []byte {
 		return nil
 	}
 	m.lines = 1
-	m.unseen <- struct{}{}
+	select {
+	case m.unseen <- struct{}{}:
+	case <-m.closed: // the next read ends the output
+	}
 	return []byte(`{"jsonrpc":"2.0","method":"` + seenMethod + `"}` + "\n")
 }
 

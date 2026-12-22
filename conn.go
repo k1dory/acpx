@@ -64,6 +64,15 @@ func (c *Conn) Subagents() *Subagents { return c.subagents }
 // ToolCalls is the connection's tool calls as they are now.
 func (c *Conn) ToolCalls() *ToolCalls { return c.calls }
 
+// Close ends the connection, and closes the agent's stdin and stdout when they are Closers. A
+// SessionUpdate still running gets the end of its context a few seconds later, and Done follows.
+// The end of the agent's output is seen without it, except by a client whose SessionUpdate does
+// not return: call Close when the agent's process is gone. The process is the caller's to stop.
+func (c *Conn) Close() error {
+	c.pipes.close()
+	return nil
+}
+
 // Agent is the agent's answer to initialize (zero before it).
 func (c *Conn) Agent() acp.InitializeResponse {
 	c.mu.Lock()
@@ -131,7 +140,7 @@ func (c *Conn) Cancel(ctx context.Context, p acp.CancelNotification) error {
 }
 
 // LoadSession continues a session and replays its history. The end of ctx ends the wait, not the
-// load.
+// load; another load of the session waits for that one's answer first.
 func (c *Conn) LoadSession(ctx context.Context, p acp.LoadSessionRequest) (r acp.LoadSessionResponse, err error) {
 	if err := c.subagents.Permit(acp.AgentMethodSessionLoad, string(p.SessionId)); err != nil {
 		return r, err
@@ -139,7 +148,10 @@ func (c *Conn) LoadSession(ctx context.Context, p acp.LoadSessionRequest) (r acp
 	if ctx.Err() != nil {
 		return r, context.Cause(ctx)
 	}
-	done := c.subagents.Reopen(string(p.SessionId), true)
+	done, err := c.subagents.Reopen(ctx, string(p.SessionId), true)
+	if err != nil {
+		return r, err
+	}
 	c.calls.Forget(string(p.SessionId)) // the replay tells them again
 	for _, child := range c.subagents.Descendants(string(p.SessionId)) {
 		c.calls.Forget(child.SessionID)
@@ -168,7 +180,10 @@ func (c *Conn) ResumeSession(ctx context.Context, p acp.ResumeSessionRequest) (r
 	if err := c.subagents.Permit(acp.AgentMethodSessionResume, string(p.SessionId)); err != nil {
 		return r, err
 	}
-	done := c.subagents.Reopen(string(p.SessionId), false)
+	done, err := c.subagents.Reopen(ctx, string(p.SessionId), false)
+	if err != nil {
+		return r, err
+	}
 	r, err = c.ClientSideConnection.ResumeSession(ctx, p)
 	done(err == nil)
 	return r, err

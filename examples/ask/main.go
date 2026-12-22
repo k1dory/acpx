@@ -158,6 +158,7 @@ func (c *client) RequestPermission(ctx context.Context, p acp.RequestPermissionR
 func askV1(ctx context.Context, p *proc.Process, dir, prompt string) error {
 	c := &client{conn: make(chan *acpx.Conn, 1)}
 	conn := acpx.Dial(c, p.Stdin, p.Stdout)
+	defer conn.Close()
 	c.conn <- conn
 	initCtx, stop := context.WithTimeout(ctx, 2*time.Minute)
 	defer stop()

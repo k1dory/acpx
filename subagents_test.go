@@ -1,11 +1,13 @@
 package acpx
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func announce(t *testing.T, s *Subagents, parent, fields string) Subagent {
@@ -106,7 +108,7 @@ func TestSubagentReplay(t *testing.T) {
 	confirmed := func(s *Subagents) bool { n, _ := s.Get("a"); return n.CanCancel && n.State.Activity == StateRunning }
 	s := NewSubagents()
 	announce(t, s, "root", running)
-	done := s.Reopen("root", true)
+	done := reopened(t, s, true)
 	if confirmed(s) {
 		t.Fatal("kept over a load")
 	}
@@ -125,7 +127,7 @@ func TestSubagentReplay(t *testing.T) {
 		t.Fatal("lost with the response")
 	}
 	// Without a replay the updates are current at once; a failure discards them.
-	done = s.Reopen("root", false)
+	done = reopened(t, s, false)
 	announce(t, s, "root", running)
 	if !confirmed(s) {
 		t.Fatal("resume")
@@ -134,14 +136,29 @@ func TestSubagentReplay(t *testing.T) {
 	if confirmed(s) {
 		t.Fatal("kept after a failed resume")
 	}
-	// An older request's end does not close a newer one.
-	first := s.Reopen("root", true)
-	s.Reopen("root", true)
+	// Another request waits for the answer to the one before; an answer counts once.
+	first := reopened(t, s, true)
+	short, stop := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer stop()
+	if _, err := s.Reopen(short, "root", true); err == nil {
+		t.Fatal("two at a time")
+	}
+	first(true)
+	reopened(t, s, true)
 	first(true)
 	announce(t, s, "root", running)
 	if confirmed(s) {
 		t.Fatal("the older request ended the newer one's replay")
 	}
+}
+
+func reopened(t *testing.T, s *Subagents, replay bool) func(bool) {
+	t.Helper()
+	done, err := s.Reopen(context.Background(), "root", replay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return done
 }
 
 func TestParseState(t *testing.T) {

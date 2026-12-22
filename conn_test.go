@@ -456,3 +456,51 @@ type discard struct{ acp.Client }
 func (discard) SessionUpdate(context.Context, acp.SessionNotification) error { return nil }
 
 func closedChan() chan struct{} { c := make(chan struct{}); close(c); return c }
+
+type stuckClient struct{ acp.Client }
+
+func (stuckClient) SessionUpdate(ctx context.Context, _ acp.SessionNotification) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// Close ends a connection whose client does not come back from an update, with calls waiting and
+// the agent held back.
+func TestCloseStuckClient(t *testing.T) {
+	conn, agent := dial(t, stuckClient{}, `{"protocolVersion":1}`)
+	prompt := make(chan error, 1)
+	go func() {
+		_, err := conn.Prompt(context.Background(), acp.PromptRequest{SessionId: "s", Prompt: []acp.ContentBlock{acp.TextBlock("x")}})
+		prompt <- err
+	}()
+	agent.Expect("session/prompt")
+	for range windows*windowLines + 1 {
+		agent.Update("s", `{"sessionUpdate":"tool_call","toolCallId":"c","title":"t"}`)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+	for _, ended := range []func() bool{
+		func() bool {
+			select {
+			case <-conn.Done():
+				return true
+			case <-time.After(15 * time.Second):
+				return false
+			}
+		},
+		func() bool {
+			select {
+			case err := <-prompt:
+				return err != nil
+			case <-time.After(5 * time.Second):
+				return false
+			}
+		},
+	} {
+		if !ended() {
+			t.Fatal("the connection does not end")
+		}
+	}
+}

@@ -1,6 +1,7 @@
 package acpx
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -107,6 +108,7 @@ type Subagents struct {
 type reopen struct {
 	replay bool
 	live   map[string]bool // sessions whose replay is over (replay_complete)
+	over   chan struct{}   // closed when the agent answered
 }
 
 // NewSubagents is an empty tree.
@@ -214,25 +216,39 @@ func (s *Subagents) currentLocked(sessionID string) bool {
 // Reopen is to be called before session/load or session/resume is sent for a session: what was
 // known of its children's state and capabilities no longer holds. replay: the agent replays the
 // history (session/load, or session/resume with replayFrom); until the replay ends the updates
-// do not say what is current. done is to be called with the
-// agent's answer, also when the client no longer waits for it: until then history may come.
-func (s *Subagents) Reopen(sessionID string, replay bool) (done func(ok bool)) {
+// do not say what is current. done is to be called with the agent's answer, also when the client
+// no longer waits for it: until then history may come. One request at a time is open for a
+// session: Reopen waits for the answer to the one before, or for the end of ctx.
+func (s *Subagents) Reopen(ctx context.Context, sessionID string, replay bool) (done func(ok bool), err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	for s.reopens[sessionID] != nil {
+		over := s.reopens[sessionID].over
+		s.mu.Unlock()
+		select {
+		case <-over:
+		case <-ctx.Done():
+		}
+		s.mu.Lock()
+		if ctx.Err() != nil {
+			return nil, context.Cause(ctx)
+		}
+	}
 	s.discardLocked(sessionID)
-	r := &reopen{replay: replay, live: map[string]bool{}}
+	r := &reopen{replay: replay, live: map[string]bool{}, over: make(chan struct{})}
 	s.reopens[sessionID] = r
 	return func(ok bool) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if s.reopens[sessionID] != r {
-			return // a later request took over
+			return // called before
 		}
 		delete(s.reopens, sessionID)
+		close(r.over)
 		if !ok {
 			s.discardLocked(sessionID)
 		}
-	}
+	}, nil
 }
 
 // endReplay: the updates from here on are current (session/load answered).

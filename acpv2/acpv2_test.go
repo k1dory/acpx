@@ -812,7 +812,8 @@ func TestRetryDuringReplay(t *testing.T) {
 // A client far behind the agent holds it back, by the number of updates and by their size; the
 // connection does not end and every update comes.
 func TestSlowClient(t *testing.T) {
-	for name, tc := range map[string]struct{ n, size int }{"many": {3000, 10}, "large": {60, 8 << 10}} {
+	for name, tc := range map[string]struct{ n, size, then int }{
+		"many": {3000, 10, 10}, "large": {60, 8 << 10, 8 << 10}, "no two fit": {4, 60 << 10, 100 << 10}, "larger than the limit": {4, 200 << 10, 200 << 10}} {
 		t.Run(name, func(t *testing.T) {
 			gate, got, all := make(chan struct{}), 0, make(chan struct{})
 			c, agent := connect(t, Options{Limits: acp.ConnectionOptions{MaxNotificationBytes: 128 << 10}, Handler: Handler{Update: func(context.Context, v2.UpdateSessionNotification) {
@@ -822,8 +823,8 @@ func TestSlowClient(t *testing.T) {
 				}
 			}}})
 			go func() {
-				text := strings.Repeat("x", tc.size)
-				for range tc.n {
+				for i := range tc.n {
+					text := strings.Repeat("x", []int{tc.size, tc.then}[i%2])
 					agent.Update("s", `{"sessionUpdate":"agent_message_chunk","messageId":"m","content":{"type":"text","text":"`+text+`"}}`)
 				}
 			}()
@@ -842,11 +843,41 @@ func TestSlowClient(t *testing.T) {
 
 // Closing a connection ends the wait for a client that is behind.
 func TestCloseWhileBehind(t *testing.T) {
-	th := newThrottle(strings.NewReader("x"), &barrier{received: 600, moved: make(chan struct{})}, acp.ConnectionOptions{})
+	th := newThrottle(strings.NewReader("x"), &barrier{received: 1024, moved: make(chan struct{})}, &acp.ConnectionOptions{})
 	done := make(chan struct{})
 	th.done = done
 	close(done)
 	if _, err := th.Read(make([]byte, 1)); err != io.EOF {
 		t.Fatal(err)
 	}
+}
+
+// A resume sent again while the agent still answers the one given up waits for that answer: the
+// refusal of the second would else make the rest of the first one's history current.
+func TestResumeAgainWaits(t *testing.T) {
+	c, agent := connect(t, Options{})
+	ctx, cancel := context.WithCancel(context.Background())
+	give := func(ctx context.Context) func(*testing.T) (Resumed, error) {
+		return async(func() (Resumed, error) {
+			return c.Resume(ctx, v2.ResumeSessionRequest{SessionId: "s", Cwd: "/w", ReplayFrom: ReplayAll()})
+		})
+	}
+	first := give(ctx)
+	m := agent.Expect("session/resume")
+	cancel()
+	if _, err := first(t); err == nil {
+		t.Fatal("no error")
+	}
+	second := give(context.Background())
+	if m, ok := agent.Next(100 * time.Millisecond); ok {
+		t.Fatalf("sent beside the first: %+v", m)
+	}
+	short, stop := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer stop()
+	if _, err := give(short)(t); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	agent.Reply(m, `{}`)
+	agent.Reply(agent.Expect("session/resume"), `{}`)
+	must[Resumed](t)(second(t))
 }
