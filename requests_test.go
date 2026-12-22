@@ -14,7 +14,7 @@ import (
 
 func permission() acp.RequestPermissionRequest {
 	title := "Edit main.go"
-	return acp.RequestPermissionRequest{SessionId: "s", ToolCall: acp.ToolCallUpdate{ToolCallId: "call_1", Title: &title},
+	return acp.RequestPermissionRequest{SessionId: "s", ToolCall: acp.ToolCallUpdate{ToolCallId: "call_1", Title: acp.PatchSet(title)},
 		Options: []acp.PermissionOption{
 			{OptionId: "yes", Name: "Allow", Kind: acp.PermissionOptionKindAllowOnce},
 			{OptionId: "always", Name: "Always allow", Kind: acp.PermissionOptionKindAllowAlways},
@@ -31,11 +31,19 @@ func TestPermissionRoundTrip(t *testing.T) {
 	if err != nil || kind != "reject_once" || resp.Outcome.Selected == nil || resp.Outcome.Selected.OptionId != "no" {
 		t.Fatalf("picked: %+v %q %v", resp, kind, err)
 	}
-	for _, reply := range []Reply{{Action: ActionDecline}, {Action: ActionCancel}} {
-		if resp, kind, err := PermissionResponse(r, reply); err != nil || kind != "cancelled" || resp.Outcome.Cancelled == nil {
-			t.Fatalf("%+v: %+v %q %v", reply, resp, kind, err)
-		}
+	// Declined, the agent goes on without the operation; cancelled, nobody chose.
+	if resp, kind, err := PermissionResponse(r, Reply{Action: ActionDecline}); err != nil || kind != "reject_once" || resp.Outcome.Selected == nil || resp.Outcome.Selected.OptionId != "no" {
+		t.Fatalf("declined: %+v %q %v", resp, kind, err)
 	}
+	if resp, kind, err := PermissionResponse(r, Reply{Action: ActionCancel}); err != nil || kind != "cancelled" || resp.Outcome.Cancelled == nil {
+		t.Fatalf("cancelled: %+v %q %v", resp, kind, err)
+	}
+	// reject_always is a decision for the future: a decline does not take it.
+	r.Options = []Option{{ID: "never", Kind: "reject_always"}}
+	if resp, kind, err := PermissionResponse(r, Reply{Action: ActionDecline}); err != nil || kind != "cancelled" || resp.Outcome.Cancelled == nil {
+		t.Fatalf("declined without reject_once: %+v %q %v", resp, kind, err)
+	}
+	r = PermissionRequest(permission())
 	for _, bad := range []Reply{{OptionID: "maybe"}, {Action: ActionAccept}, {}} {
 		if resp, _, err := PermissionResponse(r, bad); err == nil || resp.Outcome.Cancelled == nil {
 			t.Fatalf("%+v accepted: %+v", bad, resp)
@@ -46,20 +54,21 @@ func TestPermissionRoundTrip(t *testing.T) {
 // A form question carries its schema; an accepted answer gives the required fields and nothing
 // the schema does not have. A link question is accepted, declined or cancelled.
 func TestElicitationRoundTrip(t *testing.T) {
-	desc := "Which database?"
-	form := acp.UnstableCreateElicitationRequest{Form: &acp.UnstableCreateElicitationForm{Mode: "form", Message: "Pick one",
-		RequestedSchema: acp.UnstableElicitationSchema{Type: "object", Description: &desc, Required: []string{"db"},
-			Properties: map[string]any{"db": map[string]any{"type": "string", "oneOf": []any{map[string]any{"const": "pg"}, map[string]any{"const": "mysql"}}}, "note": map[string]any{"type": "string"}}}}}
+	var form acp.CreateElicitationRequest
+	if err := json.Unmarshal([]byte(`{"mode":"form","sessionId":"s","message":"Pick one","requestedSchema":{"type":"object","description":"Which database?","required":["db"],
+		"properties":{"db":{"type":"string","oneOf":[{"const":"pg","title":"PostgreSQL"},{"const":"mysql","title":"MySQL"}]},"note":{"type":"string"}}}}`), &form); err != nil {
+		t.Fatal(err)
+	}
 	r, err := ElicitationRequest(form)
 	if err != nil || r.Kind != RequestForm || r.Message != "Pick one" || !strings.Contains(string(r.Schema), `"required":["db"]`) {
 		t.Fatalf("form: %+v %v", r, err)
 	}
 	resp, err := ElicitationResponse(r, Reply{Action: ActionAccept, Content: map[string]any{"db": "pg"}})
-	if err != nil || resp.Accept == nil || resp.Accept.Content["db"] != "pg" {
+	if err != nil || resp.Accept == nil {
 		t.Fatalf("accept: %+v %v", resp, err)
 	}
 	b, _ := json.Marshal(resp)
-	if !strings.Contains(string(b), `"action":"accept"`) {
+	if !strings.Contains(string(b), `"action":"accept"`) || !strings.Contains(string(b), `"content":{"db":"pg"}`) {
 		t.Fatalf("wire: %s", b)
 	}
 	for _, bad := range []map[string]any{{}, {"db": "pg", "extra": 1}, {"db": nil}} {
@@ -73,7 +82,7 @@ func TestElicitationRoundTrip(t *testing.T) {
 	if _, err := ElicitationResponse(r, Reply{OptionID: "x"}); err == nil {
 		t.Fatal("an option for a form")
 	}
-	link := acp.UnstableCreateElicitationRequest{Url: &acp.UnstableCreateElicitationUrl{Mode: "url", Message: "Sign in to GitHub", Url: "https://github.com/login/oauth", ElicitationId: "e1"}}
+	link := acp.CreateElicitationRequest{Url: &acp.CreateElicitationUrl{Mode: "url", Session: &acp.ElicitationSessionScope{SessionId: "s"}, Message: "Sign in to GitHub", Url: "https://github.com/login/oauth", ElicitationId: "e1"}}
 	r, err = ElicitationRequest(link)
 	if err != nil || r.Kind != RequestURL || r.URL != "https://github.com/login/oauth" {
 		t.Fatalf("url: %+v %v", r, err)
@@ -125,10 +134,13 @@ func TestPendingWaitsResolvesAndExpires(t *testing.T) {
 	}
 }
 
-// Attached files follow the text as resource links; a path that is not absolute is left out.
+// Attached files follow the text as resource links; a path that is not absolute is an error.
 func TestPromptBlocks(t *testing.T) {
-	blocks := PromptBlocks("look at these", []string{"/workspace/uploads/a b.png", "relative.txt", "/workspace/repo/../repo/main.go"})
-	if len(blocks) != 3 || blocks[0].Text == nil || blocks[0].Text.Text != "look at these" {
+	if _, err := PromptBlocks("x", []string{"relative.txt"}); err == nil {
+		t.Fatal("a relative path was taken")
+	}
+	blocks, err := PromptBlocks("look at these", []string{"/workspace/uploads/a b.png", "/workspace/repo/../repo/main.go"})
+	if err != nil || len(blocks) != 3 || blocks[0].Text == nil || blocks[0].Text.Text != "look at these" {
 		t.Fatalf("blocks: %+v", blocks)
 	}
 	if l := blocks[1].ResourceLink; l == nil || l.Name != "a b.png" || l.Uri != "file:///workspace/uploads/a%20b.png" {
@@ -183,7 +195,7 @@ func TestPendingClose(t *testing.T) {
 // The agent's elicitation/complete resolves the link question it belongs to as accepted.
 func TestPendingResolveElicitation(t *testing.T) {
 	p := NewPending()
-	r, _ := ElicitationRequest(acp.UnstableCreateElicitationRequest{Url: &acp.UnstableCreateElicitationUrl{Mode: "url", Url: "https://x", ElicitationId: "e1"}})
+	r, _ := ElicitationRequest(acp.CreateElicitationRequest{Url: &acp.CreateElicitationUrl{Mode: "url", Session: &acp.ElicitationSessionScope{SessionId: "s"}, Url: "https://x", ElicitationId: "e1"}})
 	r = p.Open(r)
 	if r.ElicitationID != "e1" {
 		t.Fatalf("elicitation id: %+v", r)
@@ -205,8 +217,11 @@ func TestCheckContentTypes(t *testing.T) {
 		"db":{"type":"string","oneOf":[{"const":"pg"},{"const":"mysql"}]},
 		"note":{"type":"string"},
 		"n":{"type":"integer"},"ratio":{"type":"number"},"ok":{"type":"boolean"},
-		"tags":{"type":"array","items":{"anyOf":[{"const":"a"},{"const":"b"}]}}}}`)
-	good := map[string]any{"db": "pg", "note": "x", "n": float64(3), "ratio": 0.5, "ok": true, "tags": []any{"a", "b"}}
+		"tags":{"type":"array","maxItems":2,"items":{"anyOf":[{"const":"a"},{"const":"b"}]}},
+		"age":{"type":"integer","minimum":18,"maximum":99},"name":{"type":"string","minLength":2,"maxLength":4,"pattern":"^[а-я]+$"},
+		"mail":{"type":"string","format":"email"},"site":{"type":"string","format":"uri"},"day":{"type":"string","format":"date"},"at":{"type":"string","format":"date-time"}}}`)
+	good := map[string]any{"db": "pg", "note": "x", "n": float64(3), "ratio": 0.5, "ok": true, "tags": []any{"a", "b"},
+		"age": 18, "name": "анна", "mail": "a@b.example", "site": "https://b.example", "day": "2026-12-22", "at": "2026-12-22T10:00:00Z"}
 	if err := CheckContent(schema, good); err != nil {
 		t.Fatal(err)
 	}
@@ -218,6 +233,16 @@ func TestCheckContentTypes(t *testing.T) {
 		"string for boolean":  {"db": "pg", "ok": "yes"},
 		"tag not a choice":    {"db": "pg", "tags": []any{"c"}},
 		"tags not strings":    {"db": "pg", "tags": []any{1}},
+		"too young":           {"db": "pg", "age": 17},
+		"too old":             {"db": "pg", "age": 100},
+		"too short":           {"db": "pg", "name": "я"},
+		"too long":            {"db": "pg", "name": "аннана"},
+		"pattern":             {"db": "pg", "name": "Anna"},
+		"email":               {"db": "pg", "mail": "Anna <a@b.example>"},
+		"uri":                 {"db": "pg", "site": "b.example"},
+		"date":                {"db": "pg", "day": "2026-13-01"},
+		"date-time":           {"db": "pg", "at": "2026-12-22"},
+		"too many choices":    {"db": "pg", "tags": []any{"a", "b", "a"}},
 		"missing required":    {"note": "x"},
 		"unknown field":       {"db": "pg", "x": 1},
 	} {
@@ -231,11 +256,29 @@ func TestCheckContentTypes(t *testing.T) {
 func TestPermissionRequestContext(t *testing.T) {
 	kind := acp.ToolKindExecute
 	p := permission()
-	p.ToolCall.Kind = &kind
-	p.ToolCall.RawInput = map[string]any{"command": "rm -rf build"}
-	p.ToolCall.Content = []acp.ToolCallContent{acp.ToolContent(acp.TextBlock("Plan: clean the build"))}
+	p.ToolCall.Kind = acp.PatchSet(kind)
+	p.ToolCall.RawInput = acp.PatchSet(json.RawMessage(`{"command":"rm -rf build"}`))
+	p.ToolCall.Content = acp.PatchSet([]acp.ToolCallContent{acp.ToolContent(acp.TextBlock("Plan: clean the build"))})
 	r := PermissionRequest(p)
 	if r.ToolKind != "execute" || !strings.Contains(string(r.RawInput), "rm -rf build") || r.Text != "Plan: clean the build" {
 		t.Fatalf("context: %+v", r)
+	}
+}
+
+func TestFileLink(t *testing.T) {
+	for in, want := range map[string][2]string{
+		"/w/a b.txt":             {"a b.txt", "file:///w/a%20b.txt"},
+		`C:\work\note.txt`:       {"note.txt", "file:///C:/work/note.txt"},
+		"d:/x/../note.txt":       {"note.txt", "file:///d:/note.txt"},
+		`\\host\share\dir\a.txt`: {"a.txt", "file://host/share/dir/a.txt"},
+	} {
+		if name, uri, err := FileLink(in); err != nil || name != want[0] || uri != want[1] {
+			t.Errorf("%s: %q %q %v", in, name, uri, err)
+		}
+	}
+	for _, bad := range []string{"", "a.txt", `C:a.txt`, `C:`, `\\?\C:\a`, `\\host`, "1:/a"} {
+		if _, uri, err := FileLink(bad); err == nil {
+			t.Errorf("%q: %s", bad, uri)
+		}
 	}
 }

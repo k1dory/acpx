@@ -1,22 +1,18 @@
-// Package acpx is an Agent Client Protocol (https://agentclientprotocol.com) client layer on top
-// of github.com/coder/acp-go-sdk: ready calls for what the protocol and today's agents
-// (claude-agent-acp, codex-acp, OpenCode, Hermes) offer beyond what the SDK (v0.13.5) types.
-// It was written for a headless client that drives agents in sandboxes (k1dory/cluster-agent-k8s).
+// Package acpx is a client for coding agents that speak the Agent Client Protocol
+// (https://agentclientprotocol.com): what a program that drives such agents needs beyond the
+// messages themselves. It is a library; the command line tool openclaw/acpx is another project.
 //
-// What it adds:
+// This package has the parts that do not depend on the protocol's version, and the client for
+// ACP v1 on top of github.com/coder/acp-go-sdk:
 //
-//   - Wire, a JSON-RPC level layer between the connection and the agent's stdio. It reads the
-//     agent's capabilities the SDK drops from the initialize response (the client system prompt,
-//     steering), advertises the client's session capabilities the SDK cannot express (live
-//     notices, compaction updates), carries a session's system prompt, and hands over the session
-//     updates the SDK silently zeroes (notice, compaction_update, compaction_summary_chunk).
-//   - Conn: the SDK's client-side connection over a Wire, with Steer (_session/steering: a message
-//     joins the turn in progress) and the agent's capabilities.
-//   - Config options: select a session's mode, model or reasoning level by category (Configure),
-//     matching the agent's own values.
-//   - SessionMeta: a session request's _meta from the caller's free-form metadata and the system
-//     prompt.
+//   - Conn (Dial): the SDK's connection that also keeps the session's subagents and tool calls,
+//     and steers a turn in progress.
+//   - Subagents: the tree of child sessions, what each is doing, and which requests it takes.
+//   - ToolCalls and Change: the files a tool call changes, put together from its updates.
+//   - Request, Reply and Pending: what an agent asks a person, for a client whose person is
+//     elsewhere.
+//   - Configure: a session's mode, model, reasoning level and switches, by category.
 //
-// Everything here is a client-side convenience over published ACP surfaces; when the SDK gains a
-// field (systemPrompt, notices), the wire-level part of it can go.
+// Package acpv2 is the client for ACP v2, package agents knows how to start the agents, package
+// proc runs one.
 package acpx

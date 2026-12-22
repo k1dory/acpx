@@ -1,16 +1,10 @@
 package acpx
 
 import (
-	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
-	"strings"
-	"sync"
-	"time"
+	"slices"
 
 	acp "github.com/coder/acp-go-sdk"
 )
@@ -26,19 +20,31 @@ const (
 	RequestURL        = "url"        // elicitation/create, url mode: open a link (an OAuth sign-in) and come back
 )
 
-// Request is what the agent asks, in a form a person's client can show without knowing ACP.
+// Request is what the agent asks, in a form a person's client can show without knowing ACP, in
+// either of its versions.
 type Request struct {
-	ID         string   `json:"request_id"`
-	Kind       string   `json:"kind"`
-	ToolCallID string   `json:"tool_call_id,omitempty"` // permission: the tool call it is about
-	Title      string   `json:"title,omitempty"`
-	Message    string   `json:"message,omitempty"`
-	Options    []Option `json:"options,omitempty"` // permission: the agent's choices
-	// A permission's context: the tool's kind (edit, execute, fetch…), its input as the agent
-	// gave it (a command, a plan), and the text the tool call carries.
+	ID   string `json:"request_id"`
+	Kind string `json:"kind"`
+	// SessionID is the session that asks: a subagent's own when it is the one asking.
+	SessionID   string   `json:"session_id,omitempty"`
+	ToolCallID  string   `json:"tool_call_id,omitempty"` // the tool call it is about
+	Title       string   `json:"title,omitempty"`
+	Message     string   `json:"message,omitempty"`
+	Description string   `json:"description,omitempty"`
+	Options     []Option `json:"options,omitempty"` // permission: the agent's choices
+	// A permission's context: the tool and its kind (edit, execute, fetch…), its input as the
+	// agent gave it (a command, a plan), and the text the tool call carries.
+	ToolName string          `json:"tool_name,omitempty"`
 	ToolKind string          `json:"tool_kind,omitempty"`
 	RawInput json.RawMessage `json:"raw_input,omitempty"`
 	Text     string          `json:"text,omitempty"`
+	// Changes are the files the tool call would change; Patch their text when the agent gives it
+	// as a patch (ACP v2). A person who allows an edit is to be shown them.
+	Changes []Change `json:"changes,omitempty"`
+	Patch   string   `json:"patch,omitempty"`
+	// Command and Cwd: the command to be run, when the request is about one (ACP v2).
+	Command string `json:"command,omitempty"`
+	Cwd     string `json:"cwd,omitempty"`
 	// Schema is a form's requested schema (JSON Schema, object of primitive properties), as the
 	// agent sent it.
 	Schema json.RawMessage `json:"schema,omitempty"`
@@ -47,10 +53,10 @@ type Request struct {
 	ElicitationID string `json:"elicitation_id,omitempty"`
 }
 
-// Option is one of a permission request's choices; Kind is allow_once, allow_always,
-// reject_once or reject_always.
+// Option is one of a permission's choices; Kind is allow_once, allow_always, reject_once,
+// reject_always.
 type Option struct {
-	ID   string `json:"option_id"`
+	ID   string `json:"id"`
 	Name string `json:"name"`
 	Kind string `json:"kind"`
 }
@@ -71,331 +77,218 @@ const (
 	ActionCancel  = "cancel"
 )
 
-// PermissionRequest describes a session/request_permission for a person: the options and what
-// the tool call says it will do (its kind, its input, its text).
+// outcomeCancelled is the kind of a permission nobody chose an option for.
+const outcomeCancelled = "cancelled"
+
+// ParsePermission describes a session/request_permission (an SDK RequestPermissionRequest of
+// either version, or its JSON) for a person. The tool call it carries is merged into calls, and
+// the request tells all that is known of the call: an agent may send the diff in an update and
+// only the call's id here.
+func ParsePermission(calls *ToolCalls, request any) (Request, error) {
+	b, err := wireJSON(request)
+	if err != nil {
+		return Request{}, err
+	}
+	var w struct {
+		SessionID   string          `json:"sessionId"`
+		ToolCall    json.RawMessage `json:"toolCall"` // v1
+		Title       string          `json:"title"`    // v2, with the rest
+		Description string          `json:"description"`
+		Subject     struct {
+			ToolCall   json.RawMessage `json:"toolCall"`
+			Command    string          `json:"command"`
+			Cwd        string          `json:"cwd"`
+			ToolCallID string          `json:"toolCallId"`
+		} `json:"subject"`
+		Options []struct {
+			ID   string `json:"optionId"`
+			Name string `json:"name"`
+			Kind string `json:"kind"`
+		} `json:"options"`
+	}
+	if err := json.Unmarshal(b, &w); err != nil {
+		return Request{}, fmt.Errorf("acpx: permission request: %w", err)
+	}
+	r := Request{Kind: RequestPermission, SessionID: w.SessionID, Title: w.Title, Description: w.Description,
+		ToolCallID: w.Subject.ToolCallID, Command: w.Subject.Command, Cwd: w.Subject.Cwd}
+	for _, o := range w.Options {
+		r.Options = append(r.Options, Option{ID: o.ID, Name: o.Name, Kind: optionKind(o.Kind, o.ID)})
+	}
+	raw := w.ToolCall
+	if raw == nil {
+		raw = w.Subject.ToolCall
+	}
+	var call ToolCall
+	switch {
+	case raw != nil:
+		if call, err = calls.Merge(w.SessionID, raw); err != nil {
+			return Request{}, err
+		}
+	case r.ToolCallID != "":
+		call, _ = calls.Get(w.SessionID, r.ToolCallID)
+	}
+	if call.ID != "" {
+		r.ToolCallID = call.ID
+	}
+	if r.Title == "" {
+		r.Title = call.Title
+	}
+	r.ToolName, r.ToolKind, r.RawInput, r.Text = call.Name, call.Kind, call.RawInput, call.Text
+	r.Changes, r.Patch = call.Changes, call.Patch
+	return r, nil
+}
+
+// optionKind is an option's kind in the protocol's terms: CodeBuddy sends its own.
+func optionKind(kind, id string) string {
+	switch kind + ":" + id {
+	case "allow:allow_once":
+		return "allow_once"
+	case "allow:allow_session":
+		return "allow_always"
+	case "reject:deny":
+		return "reject_once"
+	}
+	return kind
+}
+
+// PermissionRequest describes a session/request_permission for a person from the request alone.
+// Conn.PermissionRequest also knows what the call's updates said before it.
 func PermissionRequest(p acp.RequestPermissionRequest) Request {
-	r := Request{Kind: RequestPermission, ToolCallID: string(p.ToolCall.ToolCallId)}
-	if p.ToolCall.Title != nil {
-		r.Title = *p.ToolCall.Title
-	}
-	if p.ToolCall.Kind != nil {
-		r.ToolKind = string(*p.ToolCall.Kind)
-	}
-	if p.ToolCall.RawInput != nil {
-		if b, err := json.Marshal(p.ToolCall.RawInput); err == nil && string(b) != "null" {
-			r.RawInput = b
+	return permissionRequest(NewToolCalls(1), p)
+}
+
+func permissionRequest(calls *ToolCalls, p acp.RequestPermissionRequest) Request {
+	r, err := ParsePermission(calls, p)
+	if err != nil { // a tool call without an id: the person can still answer the options
+		r = Request{Kind: RequestPermission, SessionID: string(p.SessionId)}
+		for _, o := range p.Options {
+			r.Options = append(r.Options, Option{ID: string(o.OptionId), Name: o.Name, Kind: string(o.Kind)})
 		}
-	}
-	var texts []string
-	for _, c := range p.ToolCall.Content {
-		if c.Content != nil && c.Content.Content.Text != nil && c.Content.Content.Text.Text != "" {
-			texts = append(texts, c.Content.Content.Text.Text)
-		}
-	}
-	r.Text = strings.Join(texts, "\n\n")
-	for _, o := range p.Options {
-		r.Options = append(r.Options, Option{ID: string(o.OptionId), Name: o.Name, Kind: string(o.Kind)})
 	}
 	return r
 }
 
-// PermissionResponse is the answer to the agent for a person's reply: the option they picked
-// (one the request offered), or a cancelled outcome for a declined or cancelled reply. kind is
-// the picked option's kind, "cancelled" otherwise.
-func PermissionResponse(r Request, reply Reply) (resp acp.RequestPermissionResponse, kind string, err error) {
-	cancelled := acp.RequestPermissionResponse{Outcome: acp.RequestPermissionOutcome{Cancelled: &acp.RequestPermissionOutcomeCancelled{}}}
+// Permission is the option a person's reply picks and its kind. A declined request picks the
+// agent's reject_once option: the agent goes on without the operation. With no such option, and
+// for a cancelled reply, no option is picked (optionID "", kind cancelled), which an agent may
+// take for the end of its turn. A reply that does not fit the request is an error, and picks none.
+func (r Request) Permission(reply Reply) (optionID, kind string, err error) {
 	if reply.OptionID == "" {
 		switch reply.Action {
-		case ActionDecline, ActionCancel:
-			return cancelled, "cancelled", nil
+		case ActionDecline:
+			if i := slices.IndexFunc(r.Options, func(o Option) bool { return o.Kind == "reject_once" }); i >= 0 {
+				return r.Options[i].ID, r.Options[i].Kind, nil
+			}
+			return "", outcomeCancelled, nil
+		case ActionCancel:
+			return "", outcomeCancelled, nil
 		}
-		return cancelled, "cancelled", errors.New("a permission is answered with option_id (or action decline / cancel)")
+		return "", outcomeCancelled, errors.New("a permission is answered with option_id (or action decline / cancel)")
 	}
 	for _, o := range r.Options {
 		if o.ID == reply.OptionID {
-			return acp.RequestPermissionResponse{Outcome: acp.RequestPermissionOutcome{Selected: &acp.RequestPermissionOutcomeSelected{
-				OptionId: acp.PermissionOptionId(o.ID)}}}, o.Kind, nil
+			return o.ID, o.Kind, nil
 		}
 	}
-	return cancelled, "cancelled", fmt.Errorf("option %q is not one the request offers", reply.OptionID)
+	return "", outcomeCancelled, fmt.Errorf("option %q is not one the request offers", reply.OptionID)
 }
 
-// ElicitationRequest describes an elicitation/create for a person.
-func ElicitationRequest(p acp.UnstableCreateElicitationRequest) (Request, error) {
-	switch {
-	case p.Form != nil:
-		schema, err := json.Marshal(p.Form.RequestedSchema)
-		if err != nil {
-			return Request{}, err
-		}
-		return Request{Kind: RequestForm, Message: p.Form.Message, Schema: schema}, nil
-	case p.Url != nil:
-		return Request{Kind: RequestURL, Message: p.Url.Message, URL: p.Url.Url, ElicitationID: string(p.Url.ElicitationId)}, nil
+// PermissionResponse is Request.Permission as the answer to an ACP v1 agent.
+func PermissionResponse(r Request, reply Reply) (resp acp.RequestPermissionResponse, kind string, err error) {
+	id, kind, err := r.Permission(reply)
+	if id == "" {
+		return acp.RequestPermissionResponse{Outcome: acp.RequestPermissionOutcome{Cancelled: &acp.RequestPermissionOutcomeCancelled{Outcome: outcomeCancelled}}}, kind, err
 	}
-	return Request{}, errors.New("elicitation: neither form nor url")
+	return acp.RequestPermissionResponse{Outcome: acp.RequestPermissionOutcome{Selected: &acp.RequestPermissionOutcomeSelected{
+		Outcome: "selected", OptionId: acp.PermissionOptionId(id)}}}, kind, nil
 }
 
-// ElicitationResponse is the answer to the agent for a person's reply. An accepted form must
-// give every required field, only fields the schema has, and values of the field's type (and
-// among its choices, when it has some). A link question's accept is the person's consent to open
-// the link; the agent says when the interaction completes (elicitation/complete).
-func ElicitationResponse(r Request, reply Reply) (acp.UnstableCreateElicitationResponse, error) {
+// ParseElicitation describes an elicitation/create (an SDK CreateElicitationRequest of either
+// version, or its JSON) for a person. A mode other than form and url is an error: answer it with
+// cancel.
+func ParseElicitation(request any) (Request, error) {
+	b, err := wireJSON(request)
+	if err != nil {
+		return Request{}, err
+	}
+	var w struct {
+		Mode          string          `json:"mode"`
+		SessionID     string          `json:"sessionId"`
+		ToolCallID    string          `json:"toolCallId"`
+		Message       string          `json:"message"`
+		Schema        json.RawMessage `json:"requestedSchema"`
+		URL           string          `json:"url"`
+		ElicitationID string          `json:"elicitationId"`
+	}
+	if err := json.Unmarshal(b, &w); err != nil {
+		return Request{}, fmt.Errorf("acpx: elicitation: %w", err)
+	}
+	r := Request{SessionID: w.SessionID, ToolCallID: w.ToolCallID, Message: w.Message}
+	switch w.Mode {
+	case "form":
+		r.Kind, r.Schema = RequestForm, w.Schema
+	case "url":
+		r.Kind, r.URL, r.ElicitationID = RequestURL, w.URL, w.ElicitationID
+	default:
+		return Request{}, fmt.Errorf("acpx: elicitation mode %q is neither form nor url", w.Mode)
+	}
+	return r, nil
+}
+
+// ElicitationRequest is ParseElicitation for an ACP v1 request.
+func ElicitationRequest(p acp.CreateElicitationRequest) (Request, error) { return ParseElicitation(p) }
+
+// Elicitation is the action a person's reply comes to, and an accepted form's content. An
+// accepted form must give every required field, only fields the schema has, and values the
+// field allows (CheckContent). A link question's accept is the person's consent to open the
+// link; the agent says when the interaction completes (elicitation/complete). A reply that does
+// not fit is an error, and comes to cancel.
+func (r Request) Elicitation(reply Reply) (action string, content map[string]any, err error) {
 	switch reply.Action {
-	case ActionDecline:
-		return acp.UnstableCreateElicitationResponse{Decline: &acp.UnstableCreateElicitationDecline{Action: ActionDecline}}, nil
-	case ActionCancel:
-		return CancelledElicitation(), nil
+	case ActionDecline, ActionCancel:
+		return reply.Action, nil, nil
 	case ActionAccept:
 	default:
-		return CancelledElicitation(), fmt.Errorf("an elicitation is answered with action accept, decline or cancel, not %q", reply.Action)
+		return ActionCancel, nil, fmt.Errorf("an elicitation is answered with action accept, decline or cancel, not %q", reply.Action)
 	}
-	if r.Kind == RequestForm {
-		if err := CheckContent(r.Schema, reply.Content); err != nil {
+	if r.Kind != RequestForm {
+		return ActionAccept, nil, nil
+	}
+	if err := CheckContent(r.Schema, reply.Content); err != nil {
+		return ActionCancel, nil, err
+	}
+	content = map[string]any{}
+	for k, v := range reply.Content {
+		if v != nil { // null is an absent field; the protocol has no null value
+			content[k] = v
+		}
+	}
+	return ActionAccept, content, nil
+}
+
+// ElicitationResponse is Request.Elicitation as the answer to an ACP v1 agent.
+func ElicitationResponse(r Request, reply Reply) (acp.CreateElicitationResponse, error) {
+	action, content, err := r.Elicitation(reply)
+	switch action {
+	case ActionDecline:
+		return acp.CreateElicitationResponse{Decline: &acp.CreateElicitationDecline{Action: ActionDecline}}, nil
+	case ActionCancel:
+		return CancelledElicitation(), err
+	}
+	accept := &acp.CreateElicitationAccept{Action: ActionAccept}
+	if content != nil {
+		b, err := json.Marshal(content)
+		if err != nil {
+			return CancelledElicitation(), err
+		}
+		if err := json.Unmarshal(b, &accept.Content); err != nil {
 			return CancelledElicitation(), err
 		}
 	}
-	return acp.UnstableCreateElicitationResponse{Accept: &acp.UnstableCreateElicitationAccept{Action: ActionAccept, Content: reply.Content}}, nil
+	return acp.CreateElicitationResponse{Accept: accept}, nil
 }
 
 // CancelledElicitation is the answer for a question nobody answered.
-func CancelledElicitation() acp.UnstableCreateElicitationResponse {
-	return acp.UnstableCreateElicitationResponse{Cancel: &acp.UnstableCreateElicitationCancel{Action: ActionCancel}}
-}
-
-// property is what CheckContent reads of a form field's schema. ACP forms have primitive fields
-// (string, number, integer, boolean) and multi-selects (an array of strings).
-type property struct {
-	Type  string   `json:"type"`
-	Enum  []any    `json:"enum"`
-	OneOf []choice `json:"oneOf"`
-	AnyOf []choice `json:"anyOf"`
-	Items *struct {
-		Type  string   `json:"type"`
-		Enum  []any    `json:"enum"`
-		OneOf []choice `json:"oneOf"`
-		AnyOf []choice `json:"anyOf"`
-	} `json:"items"`
-}
-
-type choice struct {
-	Const any `json:"const"`
-}
-
-// CheckContent holds a form's answers to its schema: the required fields, no field the schema
-// does not name, each value of its field's type and among its choices when it has some.
-func CheckContent(schema json.RawMessage, content map[string]any) error {
-	var s struct {
-		Properties map[string]property `json:"properties"`
-		Required   []string            `json:"required"`
-	}
-	if err := json.Unmarshal(schema, &s); err != nil {
-		return fmt.Errorf("form schema: %w", err)
-	}
-	for k, v := range content {
-		p, ok := s.Properties[k]
-		if !ok {
-			return fmt.Errorf("the form has no field %q", k)
-		}
-		if err := checkValue(p, v); err != nil {
-			return fmt.Errorf("field %q: %w", k, err)
-		}
-	}
-	for _, k := range s.Required {
-		if v, ok := content[k]; !ok || v == nil {
-			return fmt.Errorf("field %q is required", k)
-		}
-	}
-	return nil
-}
-
-func checkValue(p property, v any) error {
-	if v == nil {
-		return nil // absent; required fields are checked apart
-	}
-	switch p.Type {
-	case "string":
-		s, ok := v.(string)
-		if !ok {
-			return errors.New("a string is expected")
-		}
-		return among(s, p.Enum, append(p.OneOf, p.AnyOf...))
-	case "number":
-		if _, ok := v.(float64); !ok {
-			return errors.New("a number is expected")
-		}
-	case "integer":
-		f, ok := v.(float64)
-		if !ok || f != math.Trunc(f) {
-			return errors.New("an integer is expected")
-		}
-	case "boolean":
-		if _, ok := v.(bool); !ok {
-			return errors.New("true or false is expected")
-		}
-	case "array":
-		items, ok := v.([]any)
-		if !ok {
-			return errors.New("a list is expected")
-		}
-		for _, it := range items {
-			s, ok := it.(string)
-			if !ok {
-				return errors.New("a list of strings is expected")
-			}
-			if p.Items != nil {
-				if err := among(s, p.Items.Enum, append(p.Items.OneOf, p.Items.AnyOf...)); err != nil {
-					return err
-				}
-			}
-		}
-	default:
-		return fmt.Errorf("the field's type %q is not one a form has", p.Type)
-	}
-	return nil
-}
-
-// among: s is one of the choices, when there are any.
-func among(s string, enum []any, choices []choice) error {
-	if len(enum) == 0 && len(choices) == 0 {
-		return nil
-	}
-	for _, e := range enum {
-		if fmt.Sprint(e) == s {
-			return nil
-		}
-	}
-	for _, c := range choices {
-		if fmt.Sprint(c.Const) == s {
-			return nil
-		}
-	}
-	return fmt.Errorf("%q is not one of the choices", s)
-}
-
-// Pending holds the requests waiting for a person, by id.
-type Pending struct {
-	mu     sync.Mutex
-	reqs   map[string]*waiting
-	closed bool
-	done   chan struct{} // closed by Close: every wait ends
-}
-
-type waiting struct {
-	req      Request
-	ch       chan Reply // the reply, once (buffered)
-	resolved bool
-}
-
-// NewPending is an empty set of requests.
-func NewPending() *Pending { return &Pending{reqs: map[string]*waiting{}, done: make(chan struct{})} }
-
-// Open gives r a fresh id and holds it until Wait returns. After Close, the request is opened
-// but Wait returns at once: nobody will answer it.
-func (p *Pending) Open(r Request) Request {
-	b := make([]byte, 8)
-	_, _ = rand.Read(b)
-	r.ID = "req_" + hex.EncodeToString(b)
-	p.mu.Lock()
-	p.reqs[r.ID] = &waiting{req: r, ch: make(chan Reply, 1)}
-	p.mu.Unlock()
-	return r
-}
-
-// ErrNoRequest: the reply names no request waiting (answered already, timed out, never was).
-var ErrNoRequest = errors.New("no such request waiting")
-
-// Resolve hands a reply to the request it names. A request takes one reply: the first; it is
-// held for Wait even when Wait has not started yet.
-func (p *Pending) Resolve(reply Reply) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	w, ok := p.reqs[reply.RequestID]
-	if !ok || w.resolved || p.closed {
-		return ErrNoRequest
-	}
-	w.resolved = true
-	w.ch <- reply
-	return nil
-}
-
-// ResolveElicitation resolves the link question with this elicitation id as accepted (the agent
-// reported it complete); id is the request's, ok false when none waits.
-func (p *Pending) ResolveElicitation(elicitationID string) (id string, ok bool) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	for rid, w := range p.reqs {
-		if w.req.Kind == RequestURL && w.req.ElicitationID == elicitationID && elicitationID != "" && !w.resolved && !p.closed {
-			w.resolved = true
-			w.ch <- Reply{RequestID: rid, Action: ActionAccept}
-			return rid, true
-		}
-	}
-	return "", false
-}
-
-// Wait waits for the reply to an open request; ok is false when the context ended, timeout
-// passed (0: no limit) or Pending was closed first. The request is closed either way. A reply
-// that came before Wait started is returned.
-func (p *Pending) Wait(ctx context.Context, id string, timeout time.Duration) (reply Reply, ok bool) {
-	p.mu.Lock()
-	w := p.reqs[id]
-	p.mu.Unlock()
-	if w == nil {
-		return Reply{}, false
-	}
-	defer func() {
-		p.mu.Lock()
-		delete(p.reqs, id)
-		p.mu.Unlock()
-	}()
-	var expire <-chan time.Time
-	if timeout > 0 {
-		t := time.NewTimer(timeout)
-		defer t.Stop()
-		expire = t.C
-	}
-	select {
-	case reply = <-w.ch:
-		return reply, true
-	case <-ctx.Done():
-	case <-expire:
-	case <-p.done:
-	}
-	p.mu.Lock()
-	resolved := w.resolved
-	w.resolved = true // a late reply finds nothing
-	p.mu.Unlock()
-	if resolved && len(w.ch) > 0 {
-		return <-w.ch, true // answered at the last moment: the answer stands
-	}
-	return Reply{}, false
-}
-
-// Close ends every wait without a reply and every one to come: nobody will answer any more
-// (the conversation closed).
-func (p *Pending) Close() {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if !p.closed {
-		p.closed = true
-		close(p.done)
-	}
-}
-
-// Closed reports whether Close was called.
-func (p *Pending) Closed() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.closed
-}
-
-// Waiting lists the ids of the requests waiting.
-func (p *Pending) Waiting() []string {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	ids := make([]string, 0, len(p.reqs))
-	for id := range p.reqs {
-		ids = append(ids, id)
-	}
-	return ids
+func CancelledElicitation() acp.CreateElicitationResponse {
+	return acp.CreateElicitationResponse{Cancel: &acp.CreateElicitationCancel{Action: ActionCancel}}
 }

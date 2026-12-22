@@ -1,51 +1,119 @@
 # acpx
 
-An [Agent Client Protocol](https://agentclientprotocol.com) client layer for Go, on top of
-[`github.com/coder/acp-go-sdk`](https://github.com/coder/acp-go-sdk) v0.13.5. It adds ready-made
-calls for protocol features and agent extensions that the SDK does not type yet. The agents it
-was checked against are claude-agent-acp 0.100.0, codex-acp 2.5.0, OpenCode 1.19.5 and Hermes
-Agent 0.22.7.
+A Go library for programs that drive coding agents over the
+[Agent Client Protocol](https://agentclientprotocol.com): Claude Code, Codex, OpenCode, Gemini
+CLI, Copilot and some fifty more. It speaks ACP v1 and v2 and gives both the same types.
 
-It was written for a headless client that drives agents in sandboxes
-([k1dory/cluster-agent-k8s](https://github.com/k1dory/cluster-agent-k8s), `cmd/agent-runner`),
-but it does not depend on that project.
-
-```go
-wire := acpx.NewWire(agentStdin, agentStdout, acpx.WireOptions{Notices: true, Compaction: true})
-client.wire = wire // in its SessionUpdate: extra, sdk := wire.Classify(n.Update)
-conn := wire.Connect(client)
-init, _ := conn.Initialize(ctx, acp.InitializeRequest{ProtocolVersion: acp.ProtocolVersionNumber})
-
-var meta map[string]any
-if conn.Wire.SystemPrompt() { // sessionCapabilities.systemPrompt
-	meta = acpx.SessionMeta(nil, "Follow the repository's conventions.")
-}
-s, _ := conn.NewSession(ctx, acp.NewSessionRequest{Cwd: dir, McpServers: []acp.McpServer{}, Meta: meta})
-st := acpx.SessionState{Modes: s.Modes, Options: s.ConfigOptions}
-_ = acpx.Configure(ctx, conn, s.SessionId, st, acpx.ModeSetting, "agent-full-access")
-_ = acpx.Configure(ctx, conn, s.SessionId, st, acpx.ThoughtLevelSetting, "high")
-
-// Later, while a prompt turn runs:
-out, _ := conn.Steer(ctx, s.SessionId, "also update the tests") // injected | promptRequired
-```
-
-## What it adds
-
-| | |
-|---|---|
-| `Wire` | A JSON-RPC layer between the connection and the agent's stdio. The SDK drops some fields from `initialize`; `Wire` reads two of them, `sessionCapabilities.systemPrompt` and `_meta.steering.supported`. It advertises `clientCapabilities.session.notices` / `.compaction`, which `ClientCapabilities` cannot express. It carries a session's client system prompt (`systemPrompt`, mode `append`). It also decodes `notice`, `compaction_update` and `compaction_summary_chunk`. The SDK does not drop an update kind it does not know: it decodes it as whichever known kind its fields fit, so a notice with a title arrives as a `session_info_update`. `Classify` matches every update the SDK delivers with what was actually read. Called in the client's `SessionUpdate`, it says whether the SDK's update is genuine or is one of acpx's, keeping its place in the stream. Lines are handled up to the SDK's own 10 MiB limit, the same way however the agent's output is split into reads. |
-| `Conn` | The SDK's `ClientSideConnection` over a `Wire`. Adds `Steer`: the `_session/steering` extension (claude-agent-acp, codex-acp), which puts a message into the turn in progress. It uses `idleBehavior: promptRequired`, so the client still owns every turn. |
-| `Configure` | Selects a session's mode, model or reasoning level (`thought_level`) through the agent's configuration options. Mode falls back to `session/set_mode`. It matches the agent's own values: the exact value, a provider-qualified value (`anthropic/claude-…`), or a display name. It returns the session's state after the change: a new model may offer other reasoning levels. Anything it cannot apply comes back as an error to report. |
-| `SessionMeta` | Builds a session request's `_meta` from your metadata (for example claude-agent-acp's `claudeCode.options`) plus the system prompt. |
-| `Request`, `Pending` | Relays to a person what the agent asks them, for a headless client. A `session/request_permission` becomes `PermissionRequest`; an `elicitation/create` becomes `ElicitationRequest`, as a form with its JSON Schema or as a link such as an OAuth sign-in. Your client shows the request and sends back a `Reply`. `PermissionResponse` and `ElicitationResponse` turn that reply into the agent's answer and check it against the request. `Pending` keeps the agent's request open until the reply arrives, the time limit passes, or the context ends. |
-| `PromptBlocks` | Builds a prompt from text plus `resource_link` blocks for attached files. Every ACP agent takes these, so the agent sees the files as files. |
-
-When the SDK gains these fields, the wire-level parts can be removed.
-
-## Development
+It is a library and has nothing to do with the command line tool
+[openclaw/acpx](https://github.com/openclaw/acpx).
 
 ```sh
-go vet ./... && go test -race ./...
+go get github.com/k1dory/acpx
 ```
 
-Apache-2.0.
+| Package | |
+|---|---|
+| `acpx` | Subagents, tool calls and their diffs, permissions and questions, session options: the same for both protocol versions. The ACP v1 client (`Dial`), on [coder/acp-go-sdk](https://github.com/coder/acp-go-sdk). |
+| `acpv2` | The ACP v2 client (`Connect`): prompts with idempotency keys, an outbox, resuming. On [caelis-labs/acp-go-sdk](https://github.com/caelis-labs/acp-go-sdk). |
+| `agents` | How each agent is started: a snapshot of the public ACP registry, agents that are not in it, and your own. |
+| `proc` | Runs an agent as a child process and leaves nothing of it behind. |
+
+ACP v2 is a preview: `acpv2` may change with it.
+
+## A prompt over ACP v2
+
+```go
+registry, err := agents.Latest(ctx) // agents.Builtin(): the versions this release knows
+agent, _ := registry.Find("claude")
+launch, err := agent.Resolve(ctx, agents.Newest) // agents.Installed: download nothing
+p, err := proc.Start(launch, proc.Options{Dir: dir})
+defer p.Stop(context.Background())
+
+outbox, err := acpv2.NewDirOutbox(stateDir)
+conn, err := acpv2.Connect(ctx, p.Stdin, p.Stdout, acpv2.Options{
+	Info:   v2.Implementation{Name: "my-client", Version: "1.0.0"},
+	Outbox: outbox,
+	Handler: acpv2.Handler{
+		Update: func(ctx context.Context, n v2.UpdateSessionNotification) { /* show it */ },
+		Ask:    func(ctx context.Context, r acpx.Request) (acpx.Reply, error) { return askPerson(ctx, r) },
+	},
+})
+// errors.Is(err, acpv2.ErrVersion1): start the agent again and use acpx.Dial.
+
+s, err := conn.NewSession(ctx, v2.NewSessionRequest{Cwd: v2.AbsolutePath(dir)})
+turn, err := conn.Submit(ctx, acpv2.NewSubmission(s.SessionId, v2.TextBlock("Fix the failing test")))
+result, err := turn.Wait(ctx)
+```
+
+[`examples/ask`](examples/ask/main.go) is a whole client for both versions:
+
+```sh
+go run ./examples/ask -list
+go run ./examples/ask -agent codex "what does this repository do?"
+```
+
+## Prompts that are not run twice
+
+`NewSubmission` gives a prompt its idempotency key. When `Submit` fails, `SubmitError.Delivery`
+says what is known:
+
+| Delivery | | What to do |
+|---|---|---|
+| `NotSent` | Nothing was written to the agent. | Submit it again. |
+| `Rejected` | The agent answered with an error. | Do not repeat it as it is. |
+| `Unknown` | It was sent and no answer came. | Connect, `Resume` the session, submit the same `Submission`. |
+
+With an `Outbox` the submission is on disk before it is sent and until the agent has it, so it
+also survives a crash of the client: `Outbox.List` gives what is left. Nothing is sent again on
+its own. Resume with `ReplayAll()` before sending again: `Result.Earlier` then says that the agent
+had done the work on an earlier attempt. Without the history `Turn.Wait` may answer
+`ErrUndecided` rather than guess.
+
+The guarantee is the agent's: it need not keep a message it handles by itself, such as a slash
+command, once the connection is lost.
+
+## Subagents
+
+`conn.Subagents()` is the tree of child sessions: `Children`, `Descendants`, `Root`, and for each
+its title, state, directories and whether it takes a cancel. A child's updates and permission
+requests come under its own session id (`Request.SessionID`). The protocol lets a client send a
+child only `session/cancel`, and only while the child takes it; both connections refuse the rest
+with `ErrChildSession`. Updates replayed by a load or resume do not make a child look alive.
+
+An ACP v1 agent sends subagents to a client that declares them: use `acpx.ClientCapabilities()`.
+In v2, `conn.WaitQuiet` also waits for subagents that go on after the turn.
+
+## Diffs and permissions
+
+A permission request may name a tool call and nothing else, its diff having come in an update
+before. `Request.Changes` has the files with their operation (add, modify, delete, move, copy)
+in either case; v1 gives the texts before and after, v2 one patch in Git's format
+(`Request.Patch`). A `Reply` with `decline` picks the agent's *reject once*, so the agent goes on
+without the operation; `cancel` picks nothing. `Pending` holds the requests while the answer is
+on its way.
+
+## Agents
+
+```go
+agents.Builtin().All()                               // 57 on macOS
+launch.In("docker", "exec", "-i", box)               // in a container, a pod, a sandbox
+launch.Shell()                                       // one quoted line, for ssh
+registry.Add(agents.Agent{ID: "mine", Name: "Mine", Installed: agents.Launch{Args: []string{"mine", "acp"}}})
+agents.Fetch(ctx, http.DefaultClient, agents.RegistryURL) // the registry as it is today
+```
+
+`Resolve` with `Newest` takes the installed agent, or its npx/uvx package when the registry has a
+newer version or nothing is installed. That downloads and runs the package's code; with
+`Installed` nothing is downloaded. Binaries never are.
+
+An adapter such as ## Development
+
+```sh
+go vet ./... && go test -race ./... # with integration tests against a small agent process
+# agents of the registry, downloaded and initialized; no account needed (CI does this)
+ACPX_REGISTRY_AGENTS=claude,codex go test -tags registry -v ./internal/integration
+# with an installed agent and its account; a few short prompts
+ACPX_LIVE_AGENT=claude ACPX_LIVE_MODEL=haiku ACPX_LIVE_MODE=default go test -tags live -v ./internal/live
+```
+
+Changes between versions are in [CHANGELOG.md](CHANGELOG.md). Apache-2.0.
